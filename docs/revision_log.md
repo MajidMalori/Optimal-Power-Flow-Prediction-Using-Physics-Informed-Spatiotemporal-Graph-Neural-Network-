@@ -80,7 +80,7 @@ the changes, see F17).
 Decided 2026-11-16: long runs go in the cloud workspace (4 cores, no GPU). Full PF + OPF data
 generation started 10:17 UTC.
 
-## Code changes (branch `claude/project-thread-cue97p`)
+## Code changes (branch `refactor/reviewer-revisions`)
 
 - `src/processing/cases.py`: one place to load networks, apply operating limits, ensure costs, and build the branch table.
 - `src/processing/networks/case57_matpower.json`, `case118_matpower.json` + `scripts/tools/build_matpower_cases.py`: IEEE 57- and 118-bus from MATPOWER data (F4, F23).
