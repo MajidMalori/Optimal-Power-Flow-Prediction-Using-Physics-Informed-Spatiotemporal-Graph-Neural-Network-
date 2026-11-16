@@ -144,7 +144,9 @@ def run_evaluation(model_name, case_name, ckpt_path, device):
                 vm_pred=preds[..., 0],
                 va_pred=preds[..., 1],
                 targets=targets,
-                topology_ids=eval_topo_ids
+                topology_ids=eval_topo_ids,
+                p_gen_pred=preds[..., 2] if preds.shape[-1] >= 4 else None,
+                q_gen_pred=preds[..., 3] if preds.shape[-1] >= 4 else None,
             )
 
             p_satisfied += res["p_satisfied"]

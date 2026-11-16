@@ -1,0 +1,236 @@
+"""
+Quick, statistically honest model comparison for development work.
+
+For one case and task it
+
+1. runs an **overfit check**: every model must drive the data loss on a single
+   batch far below its start; one that cannot has a bug or cannot represent the mapping;
+2. trains every model with several **seeds** (no W&B, no plots, checkpoint
+   chosen on ``val_data_loss`` like ``train.py``);
+3. scores all of them on the **same test samples**, next to two trivial
+   **baselines** (flat start and per-bus training mean);
+4. reports mean +/- std and a 95 % confidence interval over seeds, plus a
+   *skill score* ``1 - MAE / MAE(per-bus mean)`` (> 0 means better than the
+   trivial guess).
+
+A difference between two models that is smaller than their confidence
+intervals is noise, not a result.
+
+Usage:
+    python scripts/quick_compare.py --task pf --case 33
+    python scripts/quick_compare.py --task opf --case 33 --models PIGCN,MLP --seeds 0,1,2,3,4 --epochs 40
+    python scripts/quick_compare.py --task pf --case 33 --overfit-only
+
+Outputs: reports/<task>/quick_compare/<case>/{runs.csv, summary.csv, overfit.csv}
+"""
+import argparse
+import copy
+import math
+import os
+import sys
+import tempfile
+import time
+import warnings
+
+warnings.filterwarnings("ignore")
+os.environ["LIGHTNING_PYTORCH_DISABLE_TIP"] = "1"
+
+import logging
+
+import numpy as np
+import pandas as pd
+import torch
+import yaml
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import lightning as L
+from lightning.pytorch.callbacks import ModelCheckpoint
+
+logging.getLogger("lightning.pytorch").setLevel(logging.ERROR)
+logging.getLogger("lightning.fabric").setLevel(logging.ERROR)
+
+from scripts.train import MODEL_REGISTRY, PROCESSED_DIR, PROJECT_ROOT, build_model, uses_sequences  # noqa: E402
+from src.models import PowerFlowDataModule  # noqa: E402
+from src.models.base import select_targets  # noqa: E402
+
+METRICS = ("mae_vm", "mae_va", "mae_pg", "mae_qg")
+# Two-sided 95 % Student-t quantiles for n - 1 degrees of freedom.
+_T95 = {1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571, 6: 2.447, 7: 2.365, 8: 2.306, 9: 2.262}
+
+
+def make_dm(config, case, model_name):
+    seq = config["data"]["seq_len"] if uses_sequences(model_name, config) else 1
+    dm = PowerFlowDataModule(PROCESSED_DIR, case, batch_size=config["data"]["batch_size"], seq_len=seq,
+                             task=config["data"]["task"], align_seq_len=config["data"]["seq_len"])
+    dm.setup(None)
+    return dm
+
+
+def run_config(config, case, model_name):
+    cfg = copy.deepcopy(config)
+    cfg["data"]["case_name"] = case
+    cfg["model"]["name"] = model_name
+    return cfg
+
+
+# --------------------------------------------------------------- baselines
+def baselines(config, case):
+    """MAE of two trivial predictors on the common test samples."""
+    task = config["data"]["task"]
+    out_ch = 4 if task == "opf" else 2
+    dm = make_dm(config, case, "StandardGCN")          # spatial, aligned to seq_len
+    ytr = torch.cat([select_targets(b["targets"], task, out_ch) for b in dm.train_dataloader()])
+    yte = torch.cat([select_targets(b["targets"], task, out_ch) for b in dm.test_dataloader()])
+    mean = ytr.mean(0, keepdim=True)
+    flat = torch.zeros_like(yte)                       # |V| = 1 p.u. (stored as 0), angle 0, no dispatch
+    rows = {}
+    for name, pred in (("baseline_flat", flat), ("baseline_mean", mean.expand_as(yte))):
+        err = (pred - yte).abs()
+        rows[name] = {m: float(err[..., i].mean()) for i, m in enumerate(METRICS[:out_ch])}
+    return rows, len(yte)
+
+
+# ------------------------------------------------------------ overfit check
+def overfit_check(config, case, model_name, steps=500, lr=3e-3):
+    cfg = run_config(config, case, model_name)
+    L.seed_everything(0, verbose=False)
+    dm = make_dm(cfg, case, model_name)
+    model = build_model(cfg, num_nodes=int(dm.ybus_base.shape[0]))
+    batch = next(iter(dm.train_dataloader()))
+    model._ensure_graph_buffers(batch)
+    x, edges = model._as_sequence(batch)
+    y = select_targets(batch["targets"], model.hparams.task, model.hparams.out_channels)
+    opt = torch.optim.Adam(model.parameters(), lr=lr)
+    first = None
+    for _ in range(steps):
+        opt.zero_grad()
+        loss = torch.nn.functional.mse_loss(model(x, edges), y)
+        loss.backward()
+        opt.step()
+        first = float(loss) if first is None else first
+    final = float(loss)
+    ratio = final / max(first, 1e-12)
+    return {"model": model_name, "initial_mse": first, "final_mse": final, "ratio": ratio,
+            # < 10 % of the starting loss: the model can learn. Much higher means a
+            # bug or a model that cannot represent the mapping (e.g. too few
+            # message-passing layers, or inputs that do not identify the answer).
+            "passed": bool(final < 1e-5 or ratio < 0.10)}
+
+
+# ------------------------------------------------------------ one training
+def train_once(config, case, model_name, seed, epochs, workdir):
+    cfg = run_config(config, case, model_name)
+    L.seed_everything(seed, verbose=False)
+    dm = make_dm(cfg, case, model_name)
+    model = build_model(cfg, num_nodes=int(dm.ybus_base.shape[0]))
+    ckpt = ModelCheckpoint(dirpath=os.path.join(workdir, f"{model_name}_s{seed}"), monitor="val_data_loss",
+                           mode="min", save_top_k=1)
+    trainer = L.Trainer(max_epochs=epochs, logger=False, callbacks=[ckpt], enable_progress_bar=False,
+                        enable_model_summary=False, num_sanity_val_steps=0, accelerator="auto", devices=1,
+                        deterministic=False)
+    t0 = time.time()
+    trainer.fit(model, datamodule=dm)
+    res = trainer.test(model, datamodule=dm, ckpt_path="best", verbose=False)[0]
+    row = {"model": model_name, "seed": seed, "epochs_run": trainer.current_epoch,
+           "train_s": round(time.time() - t0, 1)}
+    for k, v in res.items():
+        row[k.replace("test_", "")] = float(v)
+    return row
+
+
+def ci95(values):
+    v = np.asarray(values, dtype=float)
+    n = len(v)
+    if n < 2:
+        return float(v.mean()), float("nan"), float("nan")
+    sd = v.std(ddof=1)
+    half = _T95.get(n - 1, 1.96) * sd / math.sqrt(n)
+    return float(v.mean()), float(sd), float(half)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--task", choices=["pf", "opf"], default="pf")
+    p.add_argument("--case", default="33")
+    p.add_argument("--models", default="all", help="Comma list or 'all' (presets)")
+    p.add_argument("--seeds", default="0,1,2")
+    p.add_argument("--epochs", type=int, default=30)
+    p.add_argument("--config", default=os.path.join(PROJECT_ROOT, "configs", "training.yaml"))
+    p.add_argument("--overfit-only", action="store_true")
+    p.add_argument("--skip-overfit", action="store_true")
+    args = p.parse_args()
+
+    case = args.case if args.case.startswith("case") else f"case{args.case}"
+    with open(args.config) as fh:
+        config = yaml.safe_load(fh)
+    config["data"]["task"] = args.task
+    models = ([m for m in MODEL_REGISTRY if m != "GridModel"] if args.models == "all"
+              else [m.strip() for m in args.models.split(",")])
+    seeds = [int(s) for s in args.seeds.split(",")]
+    out_dir = os.path.join(PROJECT_ROOT, "reports", args.task, "quick_compare", case)
+    os.makedirs(out_dir, exist_ok=True)
+    pd.set_option("display.width", 200)
+
+    print(f"Quick compare | task={args.task} case={case} | models={len(models)} seeds={seeds} epochs={args.epochs}")
+
+    if not args.skip_overfit:
+        print("\n[1] Overfit check (one batch, 500 steps): loss should fall below 10 % of its start")
+        of = pd.DataFrame([overfit_check(config, case, m) for m in models])
+        of.to_csv(os.path.join(out_dir, "overfit.csv"), index=False)
+        print(of.to_string(index=False, float_format=lambda v: f"{v:.2e}"))
+        bad = of[~of.passed].model.tolist()
+        print("  -> all passed" if not bad else f"  -> CHECK: {bad} cannot fit one batch (bug, missing inputs, or too small a receptive field)")
+        if args.overfit_only:
+            return
+
+    base, n_test = baselines(config, case)
+    print(f"\n[2] Baselines on the common test set ({n_test} samples)")
+    for name, row in base.items():
+        print(f"  {name:14s} " + "  ".join(f"{k}={v:.4f}" for k, v in row.items()))
+
+    print(f"\n[3] Training {len(models)} models x {len(seeds)} seeds, {args.epochs} epochs each")
+    rows = []
+    with tempfile.TemporaryDirectory() as work:
+        for m in models:
+            for s in seeds:
+                r = train_once(config, case, m, s, args.epochs, work)
+                rows.append(r)
+                print(f"  {m:15s} seed {s}: mae_vm={r.get('mae_vm', float('nan')):.4f} "
+                      f"mae_va={r.get('mae_va', float('nan')):.4f} power_balance={r.get('power_balance', float('nan')):.2e} "
+                      f"({r['train_s']}s)")
+    runs = pd.DataFrame(rows)
+    runs.to_csv(os.path.join(out_dir, "runs.csv"), index=False)
+
+    metric_cols = [c for c in METRICS if c in runs] + [c for c in ("power_balance", "voltage_limit", "branch_capacity") if c in runs]
+    summary = []
+    for m in models:
+        sub = runs[runs.model == m]
+        row = {"model": m, "n_seeds": len(sub)}
+        for c in metric_cols:
+            mean, sd, half = ci95(sub[c])
+            row[c] = mean
+            row[f"{c}_sd"] = sd
+            row[f"{c}_ci95"] = half
+        for c in METRICS:
+            if c in runs and c in base["baseline_mean"]:
+                row[f"skill_{c}"] = 1.0 - row[c] / base["baseline_mean"][c]
+        summary.append(row)
+    for name, b in base.items():
+        summary.append({"model": name, "n_seeds": 0, **b})
+    summary = pd.DataFrame(summary)
+    summary.to_csv(os.path.join(out_dir, "summary.csv"), index=False)
+
+    print("\n[4] Summary: mean +/- 95% CI over seeds; skill > 0 means better than the per-bus mean")
+    show = ["model"]
+    for c in metric_cols:
+        summary[f"{c} (±CI)"] = summary.apply(
+            lambda r: f"{r[c]:.4f} ± {r[c + '_ci95']:.4f}" if pd.notna(r.get(c + "_ci95")) else
+            (f"{r[c]:.4f}" if pd.notna(r.get(c)) else "-"), axis=1)
+        show.append(f"{c} (±CI)")
+    show += [c for c in summary if c.startswith("skill_")]
+    print(summary[show].to_string(index=False, float_format=lambda v: f"{v:+.2f}"))
+    print(f"\nSaved to {os.path.relpath(out_dir, PROJECT_ROOT)}")
+
+
+if __name__ == "__main__":
+    main()

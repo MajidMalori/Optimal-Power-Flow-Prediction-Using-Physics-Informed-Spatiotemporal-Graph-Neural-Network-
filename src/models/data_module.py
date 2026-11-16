@@ -46,7 +46,7 @@ class PowerFlowDataset(Dataset):
     Returns individual timesteps.
     """
     def __init__(self, features, targets, topology_ids, ybus_base, contingencies, cont_timesteps, adj,
-                 valid=None, segment_ids=None):
+                 valid=None, segment_ids=None, context=1):
         self.features = features
         self.targets = targets
         self.topology_ids = topology_ids
@@ -57,7 +57,9 @@ class PowerFlowDataset(Dataset):
         n = len(features)
         valid = torch.ones(n, dtype=torch.bool) if valid is None else valid
         segment_ids = torch.zeros(n, dtype=torch.long) if segment_ids is None else segment_ids
-        self.index = valid_window_starts(valid, segment_ids, 1)
+        # With context > 1 only steps that end a valid window of that length are
+        # used, so spatial and temporal models are scored on the same samples.
+        self.index = valid_window_starts(valid, segment_ids, context) + (context - 1)
         self._edges = _TopologyEdges(ybus_base, contingencies, adj)
 
     def __len__(self):
@@ -122,7 +124,8 @@ class SpatioTemporalDataset(Dataset):
 
 
 class PowerFlowDataModule(L.LightningDataModule):
-    def __init__(self, data_dir: str, case_name: str, batch_size: int = 32, seq_len: int = 1, task: str = None):
+    def __init__(self, data_dir: str, case_name: str, batch_size: int = 32, seq_len: int = 1, task: str = None,
+                 align_seq_len: int = 1):
         super().__init__()
         # New layout: data/prep/<task>/<case>; old layout data/prep/<case> still works.
         task_dir = os.path.join(data_dir, task, case_name) if task else None
@@ -130,6 +133,9 @@ class PowerFlowDataModule(L.LightningDataModule):
         self.data_dir = task_dir if task_dir and os.path.isdir(task_dir) else os.path.join(data_dir, case_name)
         self.batch_size = batch_size
         self.seq_len = seq_len
+        # Spatial models (seq_len 1) can be restricted to the same target steps
+        # as temporal models with window length ``align_seq_len``.
+        self.align_seq_len = max(1, int(align_seq_len))
         self.meta = {}
 
     def setup(self, stage=None):
@@ -152,6 +158,9 @@ class PowerFlowDataModule(L.LightningDataModule):
         self.branch_from = torch.load(bf_path, weights_only=True) if os.path.exists(bf_path) else torch.tensor([], dtype=torch.int64)
         self.branch_to = torch.load(bt_path, weights_only=True) if os.path.exists(bt_path) else torch.tensor([], dtype=torch.int64)
         self.branch_max_s_pu = torch.load(bm_path, weights_only=True) if os.path.exists(bm_path) else torch.tensor([], dtype=torch.float32)
+        # Exact pi-model branch admittances per topology [K, L, 4]; older datasets lack them.
+        by_path = os.path.join(self.data_dir, 'branch_y_topologies.pt')
+        self.branch_y = torch.load(by_path, weights_only=True) if os.path.exists(by_path) else None
 
         def load_split(split):
             d = self.data_dir
@@ -168,7 +177,7 @@ class PowerFlowDataModule(L.LightningDataModule):
             args = (f, t, topo, self.ybus_base, self.contingencies, self.cont_timesteps, self.adj)
             if self.seq_len > 1:
                 return SpatioTemporalDataset(*args, self.seq_len, valid=valid, segment_ids=seg)
-            return PowerFlowDataset(*args, valid=valid, segment_ids=seg)
+            return PowerFlowDataset(*args, valid=valid, segment_ids=seg, context=self.align_seq_len)
 
         if stage == 'fit' or stage is None:
             self.train_dataset = make('train')
@@ -190,6 +199,8 @@ class PowerFlowDataModule(L.LightningDataModule):
             "branch_to": self.branch_to,
             "branch_max_s_pu": self.branch_max_s_pu,
         }
+        if self.branch_y is not None:
+            result["branch_y"] = self.branch_y
         
         if self.seq_len > 1:
             result["topology_ids"] = torch.stack([item["topology_ids"] for item in batch])

@@ -121,6 +121,8 @@ def train_single_model(model_name, case_name, config, group_name):
         batch_size=run_config['data']['batch_size'],
         seq_len=actual_seq_len,
         task=run_config['data'].get('task'),
+        # spatial models see the same target steps as the temporal ones
+        align_seq_len=run_config['data']['seq_len'],
     )
 
     # 2. Model

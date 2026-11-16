@@ -39,7 +39,7 @@ if ROOT not in sys.path:
 
 from src.constants import SYSTEM_PHYSICS  # noqa: E402
 from src.processing.cases import branch_table, load_network  # noqa: E402
-from src.processing.features import compute_ybus, extract_sample  # noqa: E402
+from src.processing.features import compute_admittances, extract_sample  # noqa: E402
 from src.processing.labelers import get_labeler, new_stats  # noqa: E402
 from src.processing.scenarios import ScenarioSet, generate_scenarios, topology_key  # noqa: E402
 
@@ -118,21 +118,23 @@ def run_job(task: str, case: str, frac: float, T: int, cfg: dict) -> dict:
             "topo_keys": topo_keys, "stats": stats}
 
 
-def build_topologies(case: str, keys: set[tuple]) -> tuple[dict, np.ndarray]:
+def build_topologies(case: str, keys: set[tuple]) -> tuple[dict, np.ndarray, np.ndarray]:
     """Assign an id to every topology seen in any fraction (0 = base) and
-    compute its Ybus. Ids are shared across fractions of a case, fixing the
+    compute its Ybus and per-branch admittances. Ids are shared across fractions of a case, fixing the
     original per-fraction numbering that pointed into the wrong Ybus after
     preprocessing concatenated the fractions."""
     net = load_network(case)
     ordered = [()] + sorted(k for k in keys if k != ())
-    ybus = []
+    ybus, branch_y = [], []
     for key in ordered:
         n = copy.deepcopy(net)
         if key:
             n.line.loc[key[0], "in_service"] = True
             n.line.loc[key[1], "in_service"] = False
-        ybus.append(compute_ybus(n))
-    return {k: i for i, k in enumerate(ordered)}, np.stack(ybus)
+        y, by = compute_admittances(n)
+        ybus.append(y)
+        branch_y.append(by)
+    return {k: i for i, k in enumerate(ordered)}, np.stack(ybus), np.stack(branch_y)
 
 
 def save_case(task: str, case: str, results: list[dict], cfg: dict) -> str:
@@ -142,8 +144,10 @@ def save_case(task: str, case: str, results: list[dict], cfg: dict) -> str:
         os.remove(f)
 
     all_keys = set(k for r in results for k in r["topo_keys"])
-    key_to_id, ybus_stack = build_topologies(case, all_keys)
+    key_to_id, ybus_stack, branch_y_stack = build_topologies(case, all_keys)
     np.save(os.path.join(out_dir, f"{case}_ybus_topologies.npy"), ybus_stack)
+    # [K, L, 4] (y_ff, y_ft, y_tf, y_tt) per topology, for exact branch flows
+    np.save(os.path.join(out_dir, f"{case}_branch_y_topologies.npy"), branch_y_stack)
     with open(os.path.join(out_dir, f"{case}_topologies.json"), "w") as fh:
         json.dump([{"id": i, "closed_line": (k[0] if k else None), "opened_line": (k[1] if k else None)}
                    for k, i in key_to_id.items()], fh, indent=2)

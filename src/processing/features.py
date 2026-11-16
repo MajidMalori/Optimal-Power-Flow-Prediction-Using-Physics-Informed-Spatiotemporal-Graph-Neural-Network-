@@ -107,16 +107,10 @@ def extract_sample(
     return feats, targets.astype(np.float32), bus_types
 
 
-def compute_ybus(net: pp.pandapowerNet) -> np.ndarray:
-    """Dense bus admittance matrix (p.u., ordered by ``net.bus.index``) of the
-    network's *current* topology.
-
-    Ybus does not depend on the operating point, so it is built from a copy
-    with loads and renewables switched off (an easy power flow), which avoids
-    depending on pandapower internals that change between versions.
-    """
+def _solved_probe(net: pp.pandapowerNet) -> pp.pandapowerNet:
+    """Copy of ``net`` with loads and renewables off, solved by an easy power
+    flow so that pandapower's internal case (``net._ppc``) is built."""
     import copy
-    from src.processing.topology import calculate_ybus_from_net
     from src.processing.validation import SuppressPrints
 
     probe = copy.deepcopy(net)
@@ -128,4 +122,59 @@ def compute_ybus(net: pp.pandapowerNet) -> np.ndarray:
     probe._ppc = None
     with SuppressPrints():
         pp.runpp(probe, algorithm="nr", calculate_voltage_angles=True, init="flat", numba=False)
-    return calculate_ybus_from_net(probe)
+    return probe
+
+
+def compute_ybus(net: pp.pandapowerNet) -> np.ndarray:
+    """Dense bus admittance matrix (p.u., ordered by ``net.bus.index``) of the
+    network's *current* topology.
+
+    Ybus does not depend on the operating point, so it is built from a copy
+    with loads and renewables switched off (an easy power flow), which avoids
+    depending on pandapower internals that change between versions.
+    """
+    return compute_admittances(net)[0]
+
+
+def compute_admittances(net: pp.pandapowerNet) -> tuple[np.ndarray, np.ndarray]:
+    """Ybus and the per-branch pi-model admittances of the current topology.
+
+    Returns ``(ybus [N, N], branch_y [L, 4])`` with ``branch_y[k] =
+    (y_ff, y_ft, y_tf, y_tt)`` in the order of ``cases.branch_table`` (lines,
+    then transformers), so that the branch currents are
+
+        I_from = y_ff * V_from + y_ft * V_to,   I_to = y_tf * V_from + y_tt * V_to.
+
+    This is MATPOWER's branch model: it includes line charging, transformer
+    tap ratio and phase shift, and keeps parallel branches separate. Branches
+    that are out of service get zeros.
+    """
+    from pandapower.pypower.idx_brch import F_BUS, T_BUS
+    from pandapower.pypower.makeYbus import makeYbus
+    from src.processing.cases import branch_table
+    from src.processing.topology import calculate_ybus_from_net
+
+    probe = _solved_probe(net)
+    ybus = calculate_ybus_from_net(probe)
+
+    ppc = probe._ppc
+    _, yf, yt = makeYbus(ppc["baseMVA"], ppc["bus"], ppc["branch"])
+    yf, yt = yf.tocsr(), yt.tocsr()
+    bus_lookup = probe._pd2ppc_lookups["bus"]
+    br_lookup = probe._pd2ppc_lookups["branch"]
+    table = branch_table(probe, 1.0)
+    out = np.zeros((len(table["branch_from"]), 4), dtype=np.complex128)
+    for k, (kind, elem, f, t) in enumerate(zip(table["branch_kind"], table["branch_element"],
+                                                 table["branch_from"], table["branch_to"])):
+        name = "line" if kind == 0 else "trafo"
+        frame = probe.line if kind == 0 else probe.trafo
+        if name not in br_lookup or not bool(frame.at[elem, "in_service"]):
+            continue
+        row = br_lookup[name][0] + frame.index.get_loc(elem)
+        pf, pt = int(ppc["branch"][row, F_BUS].real), int(ppc["branch"][row, T_BUS].real)
+        bf, bt = int(bus_lookup[f]), int(bus_lookup[t])
+        if (pf, pt) == (bf, bt):
+            out[k] = (yf[row, pf], yf[row, pt], yt[row, pf], yt[row, pt])
+        elif (pf, pt) == (bt, bf):          # stored the other way round in ppc
+            out[k] = (yt[row, pt], yt[row, pf], yf[row, pt], yf[row, pf])
+    return ybus, out

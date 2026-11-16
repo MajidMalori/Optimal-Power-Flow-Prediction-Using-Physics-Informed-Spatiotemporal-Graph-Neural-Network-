@@ -202,6 +202,10 @@ def preprocess_case(case_name: str, raw_dir: str, processed_dir: str, config: di
     torch.save(torch.from_numpy(ybus[1:]), os.path.join(case_dir, 'ybus_contingencies.pt'))
     torch.save(torch.from_numpy(edge_index_from_ybus(ybus[0])), os.path.join(case_dir, 'adjacency.pt'))
 
+    by_path = os.path.join(case_raw, f'{case_name}_branch_y_topologies.npy')
+    if os.path.exists(by_path):
+        torch.save(torch.from_numpy(np.load(by_path)), os.path.join(case_dir, 'branch_y_topologies.pt'))
+
     for name, dtype in (('branch_from', np.int64), ('branch_to', np.int64),
                         ('branch_max_s_pu', np.float32), ('branch_kind', np.int8)):
         arr = np.load(os.path.join(case_raw, f'{case_name}_{name}.npy')).astype(dtype)

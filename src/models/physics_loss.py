@@ -1,37 +1,48 @@
 """
-Physics-Informed Loss Functions for AC Optimal Power Flow (ACOPF)
+Physics-informed loss terms for power-flow / AC-OPF prediction.
 
-Implements three differentiable constraint equations as PyTorch loss terms:
+Three differentiable penalties (all quantities in per unit of the case's S_base):
 
-1. Power Balance (Equality)  — Eq. 3.8:  P_calc == P_true, Q_calc == Q_true
-2. Voltage Limits (Inequality) — Eq. 3.10: V_min <= V_pred <= V_max
-3. Branch Capacity (Inequality) — Eq. 3.11: |S_k| <= S_k_max
+1. Power balance (equality), Eq. (3.8):
+       S_i = V_i * conj(sum_j Y_ij V_j)  must equal  S_gen,i - S_load,i
+   PF task: the injections come from the solved targets.
+   OPF task: the generation is the model's own predicted dispatch.
+2. Voltage limits (inequality), Eq. (3.10):  V_min <= |V_i| <= V_max
+3. Branch thermal limits (inequality), Eq. (3.11):  max(|S_from|, |S_to|) <= S_max
 
-All losses use TRUE target values (not noisy features) as the reference,
-per the physics regularization paradigm (Owerko et al., 2020).
+Branch flows use the full pi-model of every branch (MATPOWER's branch model):
+
+    I_from = y_ff V_from + y_ft V_to,   I_to = y_tf V_from + y_tt V_to
+    S_from = V_from conj(I_from),       S_to = V_to conj(I_to)
+
+with (y_ff, y_ft, y_tf, y_tt) taken from pandapower for every topology
+(``branch_y``), so line charging, transformer taps / phase shifts and parallel
+branches are all exact. Datasets generated before this was added have no
+``branch_y``; for them the series-only approximation ``-Y_bus[f, t]`` is used
+and a warning is printed once.
+
+Every sample uses the Ybus of its own topology (index 0 = base network,
+k > 0 = switched topology k), selected with one batched gather.
 """
+
+import warnings
 
 import torch
 from torch import nn, Tensor
 
 
 class PhysicsLoss(nn.Module):
-    """
-    Combined physics-informed loss for ACOPF constraints.
-
-    Accepts predicted VM/VA, true targets, and grid parameters (Ybus, branch data).
-    Returns a weighted sum of the three constraint violation penalties.
+    """Weighted sum of the three constraint penalties.
 
     Args:
-        ybus:           Complex admittance matrix [N, N] (per-unit, already normalized by S_base)
-        branch_from:    From-bus indices [L] (int64)
-        branch_to:      To-bus indices [L] (int64)
-        branch_max_s_pu: Thermal limit in per-unit apparent power [L] (float32)
-        v_min:          Minimum voltage bound (p.u.), e.g. 0.85
-        v_max:          Maximum voltage bound (p.u.), e.g. 1.15
-        lambda_power:   Weight for power balance loss
-        lambda_voltage: Weight for voltage limit loss
-        lambda_branch:  Weight for branch capacity loss
+        ybus:            Base-topology admittance matrix [N, N] (complex, p.u.)
+        branch_from:     From-bus index per branch [L]
+        branch_to:       To-bus index per branch [L]
+        branch_max_s_pu: Thermal limit per branch [L] (p.u.)
+        contingencies:   Admittance matrices of the switched topologies [K-1, N, N]
+        branch_y:        Pi-model admittances per topology [K, L, 4] (complex), optional
+        v_min, v_max:    Voltage limits (p.u.)
+        lambda_*:        Weights of the three penalties
     """
 
     def __init__(
@@ -41,6 +52,7 @@ class PhysicsLoss(nn.Module):
         branch_to: Tensor,
         branch_max_s_pu: Tensor,
         contingencies: Tensor = None,
+        branch_y: Tensor = None,
         v_min: float = 0.90,
         v_max: float = 1.10,
         lambda_power: float = 0.1,
@@ -48,16 +60,25 @@ class PhysicsLoss(nn.Module):
         lambda_branch: float = 0.01,
     ):
         super().__init__()
-        # Register as buffers so they move to GPU with the model
-        self.register_buffer("ybus_base", ybus)                    # [N, N] complex128
-        self.register_buffer("branch_from", branch_from)           # [L] int64
-        self.register_buffer("branch_to", branch_to)               # [L] int64
-        self.register_buffer("branch_max_s_pu", branch_max_s_pu)   # [L] float32
-        
         if contingencies is not None and contingencies.numel() > 0:
-            self.register_buffer("contingencies", contingencies)   # [K, N, N]
+            ystack = torch.cat([ybus.unsqueeze(0), contingencies.to(ybus.dtype)], dim=0)
         else:
-            self.contingencies = None
+            ystack = ybus.unsqueeze(0)
+        self.register_buffer("ybus_stack", ystack)                 # [K, N, N] complex
+        self.register_buffer("branch_from", branch_from.long())    # [L]
+        self.register_buffer("branch_to", branch_to.long())        # [L]
+        self.register_buffer("branch_max_s_pu", branch_max_s_pu.float())  # [L]
+
+        self.exact_branches = branch_y is not None and branch_y.numel() > 0
+        if self.exact_branches:
+            if branch_y.shape[0] != ystack.shape[0]:
+                raise ValueError(f"branch_y has {branch_y.shape[0]} topologies, Ybus stack has {ystack.shape[0]}")
+            self.register_buffer("branch_y", branch_y.to(ystack.dtype))   # [K, L, 4]
+        else:
+            self.branch_y = None
+            if branch_from.numel() > 0:
+                warnings.warn("PhysicsLoss: no per-branch admittances in this dataset; branch flows use the "
+                              "series-only approximation. Regenerate the data for exact flows.", stacklevel=2)
 
         self.v_min = v_min
         self.v_max = v_max
@@ -65,155 +86,97 @@ class PhysicsLoss(nn.Module):
         self.lambda_voltage = lambda_voltage
         self.lambda_branch = lambda_branch
 
-    def _reconstruct_complex_voltage(self, vm_pred: Tensor, va_pred: Tensor) -> Tensor:
-        """
-        Reconstruct complex voltage phasor from predicted VM and VA.
-        """
-        vm_abs = vm_pred + 1.0  # Restore from deviation to absolute p.u.
-        v_complex = vm_abs.to(self.ybus_base.dtype) * torch.exp(1j * va_pred.to(self.ybus_base.dtype))
-        return v_complex
+    # Back-compat names used elsewhere in the code base.
+    @property
+    def ybus_base(self) -> Tensor:
+        return self.ybus_stack[0]
 
+    @property
+    def contingencies(self) -> Tensor:
+        return self.ybus_stack[1:]
+
+    # ------------------------------------------------------------- helpers
+    @staticmethod
+    def _as_batch(vm_pred: Tensor, va_pred: Tensor, num_nodes: int):
+        if vm_pred.dim() == 1:
+            return vm_pred.reshape(-1, num_nodes), va_pred.reshape(-1, num_nodes)
+        return vm_pred, va_pred
+
+    def _topology_index(self, topology_ids: Tensor) -> Tensor:
+        tid = topology_ids.long().reshape(-1)
+        # Unknown ids (e.g. a stale dataset) fall back to the base network.
+        return torch.where(tid < self.ybus_stack.shape[0], tid, torch.zeros_like(tid))
+
+    def _reconstruct_complex_voltage(self, vm_pred: Tensor, va_pred: Tensor) -> Tensor:
+        """Complex bus voltages from |V| (stored as deviation from 1 p.u.) and angle (rad)."""
+        dtype = self.ybus_stack.dtype
+        return (vm_pred + 1.0).to(dtype) * torch.exp(1j * va_pred.to(dtype))
+
+    def _bus_injections(self, v: Tensor, tid: Tensor):
+        y = self.ybus_stack[tid]                                   # [B, N, N]
+        s = v * torch.conj(torch.bmm(y, v.unsqueeze(-1)).squeeze(-1))
+        return s.real.float(), s.imag.float()
+
+    @staticmethod
+    def _net_injection_targets(targets: Tensor, p_gen_pred: Tensor = None, q_gen_pred: Tensor = None):
+        """Net injections the voltages must reproduce (p.u.).
+        Target columns: 0/1 load P/Q, 2/3 ext grid, 4/5 conventional, 6/7 renewable."""
+        if p_gen_pred is not None and q_gen_pred is not None:
+            return p_gen_pred.float() - targets[..., 0], q_gen_pred.float() - targets[..., 1]
+        p = targets[..., 2] + targets[..., 4] + targets[..., 6] - targets[..., 0]
+        q = targets[..., 3] + targets[..., 5] + targets[..., 7] - targets[..., 1]
+        return p, q
+
+    def branch_flows(self, v: Tensor, tid: Tensor) -> Tensor:
+        """Apparent power max(|S_from|, |S_to|) per branch [B, L] (p.u.)."""
+        f, t = self.branch_from, self.branch_to
+        vf, vt = v[:, f], v[:, t]
+        if self.exact_branches:
+            by = self.branch_y[tid]                                # [B, L, 4]
+            i_f = by[..., 0] * vf + by[..., 1] * vt
+            i_t = by[..., 2] * vf + by[..., 3] * vt
+            return torch.maximum(torch.abs(vf * torch.conj(i_f)), torch.abs(vt * torch.conj(i_t))).float()
+        y_series = -self.ybus_stack[tid][:, f, t]                  # [B, L]
+        return torch.abs(vf * torch.conj(y_series * (vf - vt))).float()
+
+    # --------------------------------------------------------------- losses
     def power_balance_loss(self, v_complex: Tensor, targets: Tensor, topology_ids: Tensor,
                            p_gen_pred: Tensor = None, q_gen_pred: Tensor = None) -> Tensor:
-        """
-        AC Power Flow Equation (Eq. 3.8) — Equality Constraint.
-        Vectorized selection of correct Ybus per sample.
-        """
-        batch_size, num_nodes = v_complex.shape
-        
-        # Select correct Ybus for each sample
-        # topology_ids == 0 -> use ybus_base
-        # topology_ids > 0  -> use contingencies[topo_id - 1]
-        
-        # We'll use a loop here for stability with diverse topologies in one batch
-        i_injected_list = []
-        for b in range(batch_size):
-            tid = topology_ids[b].item()
-            if tid == 0 or self.contingencies is None:
-                yb = self.ybus_base
-            else:
-                yb = self.contingencies[tid - 1]
-            
-            # [N, N] @ [N, 1] -> [N]
-            i_b = torch.matmul(yb, v_complex[b].unsqueeze(-1)).squeeze(-1)
-            i_injected_list.append(i_b)
-            
-        i_injected = torch.stack(i_injected_list) # [B, N]
-        s_calc = v_complex * torch.conj(i_injected)  # [B, N]
-
-        p_calc = s_calc.real.float()
-        q_calc = s_calc.imag.float()
-
-        # Reshape targets if they were passed flattened
+        B, N = v_complex.shape
         if targets.dim() == 2:
-            targets = targets.reshape(batch_size, num_nodes, -1)
-
-        if p_gen_pred is not None and q_gen_pred is not None:
-            # OPF: dispatch is predicted, so the balance is between the injections
-            # implied by the predicted voltages and the predicted dispatch minus load.
-            p_net_true = p_gen_pred.float() - targets[..., 0]
-            q_net_true = q_gen_pred.float() - targets[..., 1]
-        else:
-            p_net_true = (targets[..., 2] + targets[..., 4] + targets[..., 6] - targets[..., 0])
-            q_net_true = (targets[..., 3] + targets[..., 5] + targets[..., 7] - targets[..., 1])
-
-        loss_p = torch.mean((p_calc - p_net_true) ** 2)
-        loss_q = torch.mean((q_calc - q_net_true) ** 2)
-
-        return loss_p + loss_q
+            targets = targets.reshape(B, N, -1)
+        p_calc, q_calc = self._bus_injections(v_complex, self._topology_index(topology_ids))
+        p_ref, q_ref = self._net_injection_targets(targets, p_gen_pred, q_gen_pred)
+        return torch.mean((p_calc - p_ref) ** 2) + torch.mean((q_calc - q_ref) ** 2)
 
     def voltage_limit_loss(self, vm_pred: Tensor) -> Tensor:
-        """
-        Voltage Magnitude Constraint (Eq. 3.10) — Inequality Constraint.
-
-        Penalizes predictions outside [V_min, V_max] using ReLU:
-            Loss = MSE(ReLU(V - V_max)) + MSE(ReLU(V_min - V))
-
-        Args:
-            vm_pred: Predicted voltage magnitude deviation [B, N] (centered around 0)
-
-        Returns:
-            Scalar loss
-        """
-        vm_abs = vm_pred + 1.0  # Restore absolute p.u.
-
+        vm_abs = vm_pred + 1.0
         over = torch.relu(vm_abs - self.v_max)
         under = torch.relu(self.v_min - vm_abs)
-
         return torch.mean(over ** 2) + torch.mean(under ** 2)
 
     def branch_capacity_loss(self, v_complex: Tensor, topology_ids: Tensor) -> Tensor:
-        """
-        Branch Thermal Capacity Constraint (Eq. 3.11) — Inequality Constraint.
-        """
-        batch_size = v_complex.shape[0]
-        f_idx = self.branch_from  # [L]
-        t_idx = self.branch_to    # [L]
+        if self.branch_from.numel() == 0:
+            return v_complex.real.new_zeros(())
+        s = self.branch_flows(v_complex, self._topology_index(topology_ids))
+        return torch.mean(torch.relu(s - self.branch_max_s_pu.unsqueeze(0)) ** 2)
 
-        v_from = v_complex[:, f_idx]  # [B, L]
-        v_to = v_complex[:, t_idx]    # [B, L]
+    def forward(self, vm_pred: Tensor, va_pred: Tensor, targets: Tensor, topology_ids: Tensor,
+                p_gen_pred: Tensor = None, q_gen_pred: Tensor = None) -> dict:
+        """All three penalties. For the OPF task pass the predicted bus dispatch
+        (``p_gen_pred``, ``q_gen_pred``, p.u.)."""
+        N = self.ybus_stack.shape[-1]
+        vm_pred, va_pred = self._as_batch(vm_pred, va_pred, N)
+        B = vm_pred.shape[0]
+        if p_gen_pred is not None:
+            p_gen_pred, q_gen_pred = p_gen_pred.reshape(B, N), q_gen_pred.reshape(B, N)
+        v = self._reconstruct_complex_voltage(vm_pred, va_pred)
 
-        # Select correct y_branch per sample
-        y_branch_list = []
-        for b in range(batch_size):
-            tid = topology_ids[b].item()
-            if tid == 0 or self.contingencies is None:
-                yb = self.ybus_base
-            else:
-                yb = self.contingencies[tid - 1]
-            y_branch_list.append(-yb[f_idx, t_idx])
-            
-        y_branch = torch.stack(y_branch_list) # [B, L]
-
-        # Branch current: I_k = Y_branch * (V_from - V_to)
-        i_branch = y_branch * (v_from - v_to)  # [B, L]
-
-        # Apparent power magnitude: |S_k| = |V_from * conj(I_k)|
-        s_branch = torch.abs(v_from * torch.conj(i_branch))  # [B, L]
-
-        # S_max: in per-unit
-        s_max = self.branch_max_s_pu.unsqueeze(0).float()  # [1, L]
-
-        violation = torch.relu(s_branch.float() - s_max)
-        return torch.mean(violation ** 2)
-
-    def forward(
-        self,
-        vm_pred: Tensor,
-        va_pred: Tensor,
-        targets: Tensor,
-        topology_ids: Tensor,
-        p_gen_pred: Tensor = None,
-        q_gen_pred: Tensor = None,
-    ) -> dict:
-        """
-        Compute all three physics constraint losses. For the OPF task pass the
-        predicted bus dispatch (``p_gen_pred``, ``q_gen_pred``, p.u.).
-        """
-        # Auto-reshape if flat (spatial models case)
-        if vm_pred.dim() == 1:
-            num_nodes = self.ybus_base.shape[0]
-            batch_size = vm_pred.shape[0] // num_nodes
-            vm_pred = vm_pred.reshape(batch_size, num_nodes)
-            va_pred = va_pred.reshape(batch_size, num_nodes)
-        else:
-            batch_size = vm_pred.shape[0]
-
-        v_complex = self._reconstruct_complex_voltage(vm_pred, va_pred)
-
-        if p_gen_pred is not None and p_gen_pred.dim() == 1:
-            p_gen_pred = p_gen_pred.reshape(batch_size, -1)
-            q_gen_pred = q_gen_pred.reshape(batch_size, -1)
-        loss_power = self.power_balance_loss(v_complex, targets, topology_ids, p_gen_pred, q_gen_pred)
+        loss_power = self.power_balance_loss(v, targets, topology_ids, p_gen_pred, q_gen_pred)
         loss_voltage = self.voltage_limit_loss(vm_pred)
-        loss_branch = self.branch_capacity_loss(v_complex, topology_ids)
-
-        total = (
-            self.lambda_power * loss_power
-            + self.lambda_voltage * loss_voltage
-            + self.lambda_branch * loss_branch
-        )
-
+        loss_branch = self.branch_capacity_loss(v, topology_ids)
+        total = (self.lambda_power * loss_power + self.lambda_voltage * loss_voltage
+                 + self.lambda_branch * loss_branch)
         return {
             "physics_loss": total,
             "power_balance_loss": loss_power.detach(),
@@ -222,92 +185,46 @@ class PhysicsLoss(nn.Module):
         }
 
     @torch.no_grad()
-    def evaluate_constraints(
-        self,
-        vm_pred: Tensor,
-        va_pred: Tensor,
-        targets: Tensor,
-        topology_ids: Tensor,
-        p_tol: float = 0.005,  # 0.5% power balance tolerance (standard for OPF)
-    ) -> dict:
-        """
-        Evaluate binary constraint satisfaction for benchmarking.
-        Returns counts of violations and total items checked.
-        """
-        # Auto-reshape if flat
-        if vm_pred.dim() == 1:
-            num_nodes = self.ybus_base.shape[0]
-            batch_size = vm_pred.shape[0] // num_nodes
-            vm_pred = vm_pred.reshape(batch_size, num_nodes)
-            va_pred = va_pred.reshape(batch_size, num_nodes)
-        else:
-            batch_size, num_nodes = vm_pred.shape
+    def evaluate_constraints(self, vm_pred: Tensor, va_pred: Tensor, targets: Tensor, topology_ids: Tensor,
+                             p_tol: float = 0.005, p_gen_pred: Tensor = None, q_gen_pred: Tensor = None) -> dict:
+        """Counts of satisfied constraints, evaluated on the *predicted* state.
 
-        v_complex = self._reconstruct_complex_voltage(vm_pred, va_pred)
-        
-        # 1. Power Balance
-        i_injected_list = []
-        for b in range(batch_size):
-            tid = topology_ids[b].item()
-            yb = self.ybus_base if (tid == 0 or self.contingencies is None) else self.contingencies[tid - 1]
-            i_injected_list.append(torch.matmul(yb, v_complex[b].unsqueeze(-1)).squeeze(-1))
-        
-        i_injected = torch.stack(i_injected_list)
-        s_calc = v_complex * torch.conj(i_injected)
-        p_calc = s_calc.real.float()
-        q_calc = s_calc.imag.float()
-
+        For the OPF task pass the predicted dispatch: the balance is then checked
+        against what the model itself proposes, not against the true dispatch.
+        ``p_tol`` is the per-bus mismatch tolerance in p.u.
+        """
+        N = self.ybus_stack.shape[-1]
+        vm_pred, va_pred = self._as_batch(vm_pred, va_pred, N)
+        B = vm_pred.shape[0]
         if targets.dim() == 2:
-            targets = targets.reshape(batch_size, num_nodes, -1)
+            targets = targets.reshape(B, N, -1)
+        if p_gen_pred is not None:
+            p_gen_pred, q_gen_pred = p_gen_pred.reshape(B, N), q_gen_pred.reshape(B, N)
+        tid = self._topology_index(topology_ids)
+        v = self._reconstruct_complex_voltage(vm_pred, va_pred)
 
-        p_net_true = (targets[..., 2] + targets[..., 4] + targets[..., 6] - targets[..., 0])
-        q_net_true = (targets[..., 3] + targets[..., 5] + targets[..., 7] - targets[..., 1])
+        p_calc, q_calc = self._bus_injections(v, tid)
+        p_ref, q_ref = self._net_injection_targets(targets, p_gen_pred, q_gen_pred)
+        p_ok = (p_calc - p_ref).abs() < p_tol
+        q_ok = (q_calc - q_ref).abs() < p_tol
 
-        p_err = torch.abs(p_calc - p_net_true)
-        q_err = torch.abs(q_calc - q_net_true)
-        
-        p_satisfied = (p_err < p_tol).sum().item()
-        q_satisfied = (q_err < p_tol).sum().item()
-        total_p_q = batch_size * num_nodes
-
-        # 2. Voltage Limits
         vm_abs = vm_pred + 1.0
-        v_satisfied = ((vm_abs >= self.v_min) & (vm_abs <= self.v_max)).sum().item()
-        total_v = batch_size * num_nodes
+        v_ok = (vm_abs >= self.v_min) & (vm_abs <= self.v_max)
 
-        # 3. Branch Capacity
-        f_idx = self.branch_from
-        t_idx = self.branch_to
-        v_from = v_complex[:, f_idx]
-        v_to = v_complex[:, t_idx]
-        
-        y_branch_list = []
-        for b in range(batch_size):
-            tid = topology_ids[b].item()
-            yb = self.ybus_base if (tid == 0 or self.contingencies is None) else self.contingencies[tid - 1]
-            y_branch_list.append(-yb[f_idx, t_idx])
-            
-        y_branch = torch.stack(y_branch_list)
-        s_branch = torch.abs(v_from * torch.conj(y_branch * (v_from - v_to)))
-        s_max = self.branch_max_s_pu.unsqueeze(0).float()
-        
-        s_satisfied = (s_branch <= s_max).sum().item()
-        total_s = batch_size * s_branch.shape[1]
+        if self.branch_from.numel():
+            s_ok = self.branch_flows(v, tid) <= self.branch_max_s_pu.unsqueeze(0)
+        else:
+            s_ok = torch.ones(B, 0, dtype=torch.bool, device=v.device)
 
-        # A sample is fully "feasible" if ALL its constraints are met
-        p_v_s_all_met = (p_err < p_tol).all(dim=1) & (q_err < p_tol).all(dim=1) & \
-                        ((vm_abs >= self.v_min) & (vm_abs <= self.v_max)).all(dim=1) & \
-                        (s_branch <= s_max).all(dim=1)
-        feasible_samples = p_v_s_all_met.sum().item()
-
+        feasible = p_ok.all(1) & q_ok.all(1) & v_ok.all(1) & s_ok.all(1)
         return {
-            "p_satisfied": p_satisfied,
-            "q_satisfied": q_satisfied,
-            "v_satisfied": v_satisfied,
-            "s_satisfied": s_satisfied,
-            "total_p_q": total_p_q,
-            "total_v": total_v,
-            "total_s": total_s,
-            "feasible_samples": feasible_samples,
-            "total_samples": batch_size
+            "p_satisfied": int(p_ok.sum()),
+            "q_satisfied": int(q_ok.sum()),
+            "v_satisfied": int(v_ok.sum()),
+            "s_satisfied": int(s_ok.sum()),
+            "total_p_q": B * N,
+            "total_v": B * N,
+            "total_s": B * s_ok.shape[1],
+            "feasible_samples": int(feasible.sum()),
+            "total_samples": B,
         }

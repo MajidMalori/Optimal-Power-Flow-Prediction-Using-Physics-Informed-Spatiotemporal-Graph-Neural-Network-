@@ -203,6 +203,7 @@ class GridModel(L.LightningModule):
                 branch_to=batch["branch_to"].to(self.device),
                 branch_max_s_pu=batch["branch_max_s_pu"].to(self.device),
                 contingencies=batch.get("contingencies", torch.tensor([])).to(self.device),
+                branch_y=batch["branch_y"].to(self.device) if batch.get("branch_y") is not None else None,
                 v_min=self.hparams.v_min,
                 v_max=self.hparams.v_max,
                 lambda_power=self.hparams.lambda_power_balance,
@@ -259,7 +260,7 @@ class GridModel(L.LightningModule):
                                weight_decay=self.hparams.weight_decay)
         sched = torch.optim.lr_scheduler.ReduceLROnPlateau(opt, patience=self.hparams.lr_patience,
                                                            factor=self.hparams.lr_factor)
-        return {"optimizer": opt, "lr_scheduler": {"scheduler": sched, "monitor": "val_loss"}}
+        return {"optimizer": opt, "lr_scheduler": {"scheduler": sched, "monitor": "val_data_loss"}}
 
     # Back-compat helper used by evaluation scripts
     def _get_physics_loss(self, batch):
