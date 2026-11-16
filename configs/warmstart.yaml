@@ -23,7 +23,9 @@ models:
   - PIGCGRU
   - PIResnetGCLSTM
   - PIResnetGCGRU
+  - MLP
+  - PIMLP
 
 data:
-  batch_size: 1  # Crucial: Must be 1 to test each sample in sequential pandapower net loops
+  batch_size: 64  # inference only; every test step is rebuilt and solved on its own
   seq_len: 1

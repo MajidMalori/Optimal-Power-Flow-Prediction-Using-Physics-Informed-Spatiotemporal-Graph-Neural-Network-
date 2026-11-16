@@ -1,282 +1,426 @@
-#!/usr/bin/env python3
+"""
+Warm-start and predict-then-repair benchmark on the regular test split.
+
+For one task and case, every trained model predicts the test set. A sample of
+test steps is then rebuilt as a pandapower network from the cached scenarios
+with the dataset's own labeller, so the network is exactly the one that was
+labelled (the rebuilt solution is checked against the stored label and
+samples that do not reproduce it are dropped and counted).
+
+PF  (Newton-Raphson power flow)
+    NR is started from ``flat`` (|V| = 1, theta = 0), ``dc`` (DC power-flow
+    angles) and ``learned`` (the model's |V| and theta). Reported: convergence,
+    iterations, wall time, and the distance of the converged solution from the
+    label (all starts must reach the same solution).
+
+OPF (pandapower AC OPF, interior point)
+    The OPF is started from ``flat`` (pandapower default, middle of the
+    bounds), ``pf`` (power flow of the set-points), ``dcopf`` (DC-OPF
+    solution) and ``learned`` (predicted |V|, theta, Pg, Qg). Reported:
+    convergence, iterations, time and cost against the labelled optimum.
+
+    ``repair`` is the predict-then-repair route without any OPF: the predicted
+    dispatch and voltages become set-points of one Newton-Raphson power flow.
+    Reported: convergence, feasibility (bus voltage, branch loading, generator
+    P/Q limits), the optimality gap against the labelled cost, and time.
+
+Cost gaps are relative to the labelled optimum of the step, with the
+denominator floored at 5 % of the mean test cost (at high renewable shares
+the optimum can be close to zero). Speed-ups are ratios of median times against the cold start of the same
+sample (``flat``); iteration counts do not depend on the machine.
+
+Usage:
+    python scripts/benchmark_warmstart.py --task pf --case 57
+    python scripts/benchmark_warmstart.py --task opf --case 118 --models PIResnetGCLSTM,MLP --samples 100
+    python scripts/benchmark_warmstart.py --task pf --case 33 --models PIGCN --ckpt path/to/best.ckpt
+
+Checkpoints are taken from ``checkpoints/<task>/**/<model>_<case>/*.ckpt``
+(newest file) unless ``--ckpt`` is given.
+Outputs: reports/<task>/warmstart/<case>/{samples.csv, summary.csv}
+"""
+from __future__ import annotations
+
+import argparse
+import copy
+import glob
+import json
+import logging
 import os
 import sys
-import yaml
-import json
-import torch
-import argparse
-import numpy as np
-import pandas as pd
-from tqdm import tqdm
+import time
 import warnings
+from dataclasses import replace
 
 warnings.filterwarnings("ignore")
-import logging
-logging.getLogger('matplotlib.font_manager').setLevel(logging.ERROR)
+os.environ.setdefault("LIGHTNING_PYTORCH_DISABLE_TIP", "1")
+
+import numpy as np
+import pandas as pd
 import pandapower as pp
+import torch
+import yaml
 
-PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, PROJECT_ROOT)
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
 
-from src.models import PowerFlowDataModule, get_model_registry
+from scripts.generate_data import get_scenarios, load_config as load_data_config  # noqa: E402
+from scripts.preprocess_data import time_based_split  # noqa: E402
+from src.benchmarks.opf_warmstart import solve_opf  # noqa: E402
+from src.constants import TargetIndices  # noqa: E402
+from src.models import PowerFlowDataModule, get_model_registry  # noqa: E402
+from src.processing.cases import load_network  # noqa: E402
+from src.processing.labelers import get_labeler, new_stats  # noqa: E402
 
-MODEL_REGISTRY = get_model_registry()
-from src.constants import TargetIndices, FeatureIndices
-from src.processing.topology import load_network
-from src.benchmarks.warm_start_evaluator import WarmStartEvaluator
-from src.visualization.plot_warmstart import plot_warmstart_metrics, plot_cross_case_scaling
-from scripts.preprocess_data import denormalize_predictions
-import glob
+logging.getLogger("pandapower").setLevel(logging.ERROR)
+PROCESSED_DIR = os.path.join(ROOT, "data", "prep")
+PF_INITS = ("flat", "dc", "learned")
+OPF_INITS = ("flat", "pf", "dcopf", "learned")
+# A rebuilt step must reproduce its stored label to this accuracy.
+MATCH_TOL_VM, MATCH_TOL_VA = 1e-3, 1e-3
 
-def get_latest_checkpoint(model_name, case_name):
-    pattern = os.path.join(PROJECT_ROOT, "checkpoints", "**", f"{model_name}_{case_name}", "*.ckpt")
-    files = glob.glob(pattern, recursive=True)
+
+# ------------------------------------------------------------- models
+def find_checkpoint(root: str, model: str, case: str) -> str | None:
+    files = glob.glob(os.path.join(root, "**", f"{model}_{case}", "*.ckpt"), recursive=True)
     return max(files, key=os.path.getmtime) if files else None
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--case", type=str, default="case33")
-    parser.add_argument("--model", type=str, default="all")
-    parser.add_argument("--samples", type=int, default=None, help="Overrides max_samples in config if provided")
-    args = parser.parse_args()
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    
-    config_path = os.path.join(PROJECT_ROOT, "configs", "warmstart.yaml")
-    with open(config_path, 'r') as f:
-        config = yaml.safe_load(f)
+def load_model(name: str, ckpt: str):
+    model = get_model_registry()[name].load_from_checkpoint(ckpt, map_location="cpu", strict=False)
+    return model.eval()
 
-    if args.case.lower() == "all":
-        cases = config['evaluation']['benchmark']['cases']
+
+@torch.no_grad()
+def predict_test(model, task: str, case: str, seq_len_cfg: int, s_base: float) -> tuple[np.ndarray, dict]:
+    """Predictions for the test split in physical units, keyed by the index of
+    the predicted step in the test arrays. Also returns the inference time per sample."""
+    temporal = model.hparams.get("temporal", "none") != "none"
+    seq = seq_len_cfg if temporal else 1
+    dm = PowerFlowDataModule(PROCESSED_DIR, case, batch_size=64, seq_len=seq, task=task, align_seq_len=seq_len_cfg)
+    dm.setup("test")
+    ds = dm.test_dataset
+    target_idx = (ds.index + (seq - 1)).numpy() if temporal else ds.index.numpy()
+    preds, t_inf = [], 0.0
+    for batch in dm.test_dataloader():
+        model._ensure_graph_buffers(batch)
+        x, edges = model._as_sequence(batch)
+        t0 = time.perf_counter()
+        preds.append(model(x, edges).cpu().numpy())
+        t_inf += time.perf_counter() - t0
+    p = np.concatenate(preds)
+    out = {"vm": p[..., 0] + 1.0, "va_rad": p[..., 1].astype(float)}
+    if p.shape[-1] >= 4:
+        out["pg_mw"] = p[..., 2] * s_base
+        out["qg_mvar"] = p[..., 3] * s_base
+    out["infer_ms"] = 1e3 * t_inf / max(1, len(p))
+    return target_idx, out
+
+
+# ------------------------------------------------------- rebuild steps
+def test_positions(prep_dir: str, T: int) -> tuple[np.ndarray, np.ndarray]:
+    """(fraction index, time step) of every row of the test arrays."""
+    seg = torch.load(os.path.join(prep_dir, "test_segment_ids.pt"), weights_only=True).numpy().astype(int)
+    _, start = time_based_split(T)
+    t = np.zeros(len(seg), int)
+    for s in np.unique(seg):
+        rows = np.where(seg == s)[0]
+        t[rows] = start + np.arange(len(rows))
+    return seg, t
+
+
+def pin_to_label(net, target: np.ndarray, s_base: float) -> None:
+    """Set the renewable P/Q and conventional P of every bus to the stored PF
+    label and re-solve. The labeller draws the renewable Q with a random
+    factor that depends on the whole history of the series, so replaying a
+    single step only reproduces the label after this."""
+    for et, cp, cq in (("sgen", TargetIndices.P_REN, TargetIndices.Q_REN), ("gen", TargetIndices.P_CONV, None)):
+        tbl = net[et]
+        for b in set(tbl.bus[tbl.in_service]):
+            ids = tbl.index[(tbl.bus == b) & tbl.in_service]
+            w = tbl.loc[ids, "p_mw"].clip(lower=0).values
+            w = w / w.sum() if w.sum() > 0 else np.full(len(ids), 1.0 / len(ids))
+            tbl.loc[ids, "p_mw"] = w * float(target[b, cp]) * s_base
+            if cq is not None:
+                tbl.loc[ids, "q_mvar"] = w * float(target[b, cq]) * s_base
+    pp.runpp(net, algorithm="nr", calculate_voltage_angles=True, tolerance_mva=1e-8, numba=True)
+
+
+def rebuild_steps(task: str, case: str, frac: float, T: int, steps: list[int], cfg: dict):
+    """Yield ``(t, net, result)`` for every requested step that the labeller
+    solves, with ``net`` a copy of the labelled network (solved state for PF,
+    the OPF-ready network with its solution for OPF). The step before each
+    requested one is replayed first so the labeller is never at t = 0."""
+    base_net = load_network(case)
+    scen, net, _ = get_scenarios(case, frac, T, cfg, base_net)
+    order = sorted({max(0, s - 1) for s in steps} | set(steps))
+    idx = np.array(order)
+    sub = replace(scen, load_p_mw=scen.load_p_mw[idx], load_q_mvar=scen.load_q_mvar[idx],
+                  ren_avail_mw=scen.ren_avail_mw[idx], hour=scen.hour[idx], day=scen.day[idx],
+                  switch_closed=scen.switch_closed[idx], switch_opened=scen.switch_opened[idx])
+    wanted = set(steps)
+    for k, res in get_labeler(task, case, cfg).iterate(net, sub, new_stats(len(order))):
+        t = order[k]
+        if t in wanted and res.success:
+            yield t, copy.deepcopy(net), res
+
+
+# ----------------------------------------------------------- PF solves
+def run_pf(net, init: str, point: dict | None, max_iter: int, trials: int) -> dict:
+    kw = dict(algorithm="nr", calculate_voltage_angles=True, max_iteration=max_iter, tolerance_mva=1e-8,
+              numba=True)
+    if init == "learned":
+        kw.update(init="auto", init_vm_pu=point["vm"], init_va_degree=np.rad2deg(point["va_rad"]))
     else:
-        cases = [args.case if args.case.startswith("case") else f"case{args.case}"]
-        
-    model_list = config['models'] if args.model.lower() == "all" else [args.model]
-
-    global_results = []
-
-    for case in cases:
-        print(f"\nWarm-Start Benchmark: {case}")
-        output_dir = os.path.join(PROJECT_ROOT, "reports", "benchmarks", "warm_start", case)
-        
-        # Ensure a clean start by clearing the case-specific report directory
-        if os.path.exists(output_dir):
-            import shutil
-            shutil.rmtree(output_dir)
-        os.makedirs(output_dir, exist_ok=True)
-        
-        net = load_network(case)
-        
-        # Warm-up run to eliminate first-call overhead (Numba compilation, etc)
+        kw.update(init=init)
+    times, m = [], None
+    for _ in range(max(1, trials)):
+        m = copy.deepcopy(net)
+        t0 = time.perf_counter()
         try:
-            pp.runpp(net, algorithm="nr", init="flat", max_iteration=5)
+            pp.runpp(m, **kw)
+            ok = bool(m.converged)
         except Exception:
-            pass
-            
-        bench_cfg = config['evaluation']['benchmark']
-        evaluator = WarmStartEvaluator(
-            net=net,
-            case_name=case,
-            max_iter=bench_cfg.get('max_iterations', 100),
-            tolerance=float(bench_cfg.get('tolerance', 1e-5))
-        )
-        
-        dm = PowerFlowDataModule(
-            data_dir=os.path.join(PROJECT_ROOT, "data", "prep"),
-            case_name=case,
-            batch_size=config['data']['batch_size'],
-            seq_len=config['data']['seq_len']
-        )
-        dm.setup(stage="test")
-        test_loader = dm.test_dataloader()
-        
-        all_results = []
-        
-        desc = f"Evaluating {case}"
-        desc = f"{desc:<25}"
-        pbar = tqdm(model_list, desc=desc, leave=True,
-                    bar_format="{desc}: {percentage:3.0f}%|{bar}| {n}/{total} models",
-                    unit="model")
-        for model_name in pbar:
-            ckpt = get_latest_checkpoint(model_name, case)
-            if not ckpt:
+            ok = False
+        times.append((time.perf_counter() - t0) * 1e3)
+    row = {"converged": ok, "time_ms": float(np.median(times)),
+           "iterations": int(m._ppc.get("iterations", -1)) if ok and getattr(m, "_ppc", None) else -1}
+    if ok:
+        row["vm"], row["va_rad"] = m.res_bus.vm_pu.values.copy(), np.deg2rad(m.res_bus.va_degree.values)
+    return row
+
+
+# ---------------------------------------------------------- OPF repair
+def poly_cost(net, p_by: dict) -> float:
+    """Cost of a dispatch with the network's polynomial costs (P terms only)."""
+    total = 0.0
+    for _, c in net.poly_cost.iterrows():
+        p = p_by.get((c.et, int(c.element)))
+        if p is not None:
+            total += c.cp0_eur + c.cp1_eur_per_mw * p + c.cp2_eur_per_mw2 * p * p
+    return float(total)
+
+
+def dispatch_of(net, res: bool = True) -> dict:
+    out = {}
+    for et, tbl in (("gen", "res_gen"), ("ext_grid", "res_ext_grid"), ("sgen", "res_sgen")):
+        if len(net[et]):
+            vals = net[tbl].p_mw if res else net[et].p_mw
+            out.update({(et, int(i)): float(v) for i, v in vals.items()})
+    return out
+
+
+def repair(net, point: dict, max_iter: int) -> dict:
+    """Use the predicted dispatch and voltages as set-points of one NR power
+    flow and check the result against the OPF constraints. The predicted
+    injection of a bus goes to its conventional units first (within their P
+    limits) and the rest to its renewables (within availability); the slack
+    absorbs the mismatch."""
+    m = copy.deepcopy(net)
+    t0 = time.perf_counter()
+    pg = point["pg_mw"]
+    for b in set(m.gen.bus) | set(m.sgen.bus):
+        rest = float(pg[b])
+        for i in m.gen.index[m.gen.bus == b]:
+            lo, hi = float(m.gen.at[i, "min_p_mw"]), float(m.gen.at[i, "max_p_mw"])
+            m.gen.at[i, "p_mw"] = p = float(np.clip(rest, lo, hi))
+            rest -= p
+        for i in m.sgen.index[m.sgen.bus == b]:
+            hi = float(m.sgen.at[i, "max_p_mw"]) if "max_p_mw" in m.sgen else float(m.sgen.at[i, "p_mw"])
+            m.sgen.at[i, "p_mw"] = p = float(np.clip(rest, 0.0, max(hi, 0.0)))
+            rest -= p
+            m.sgen.at[i, "q_mvar"] = 0.0
+    if len(m.gen):
+        m.gen["vm_pu"] = point["vm"][m.gen.bus.values]
+    m.ext_grid["vm_pu"] = point["vm"][m.ext_grid.bus.values]
+    try:
+        pp.runpp(m, algorithm="nr", calculate_voltage_angles=True, max_iteration=max_iter, numba=True)
+        ok = bool(m.converged)
+    except Exception:
+        ok = False
+    dt = (time.perf_counter() - t0) * 1e3
+    row = {"converged": ok, "time_ms": dt}
+    if not ok:
+        return row
+    vm = m.res_bus.vm_pu.values
+    v_viol = np.maximum(m.bus.min_vm_pu.values - vm, 0) + np.maximum(vm - m.bus.max_vm_pu.values, 0)
+    load = [m.res_line.loading_percent.values[m.line.in_service.values]]
+    if len(m.trafo):
+        load.append(m.res_trafo.loading_percent.values)
+    loading = float(np.nanmax(np.concatenate(load))) if load else 0.0
+    q_viol = p_viol = 0.0
+    for et, tbl in (("gen", "res_gen"), ("ext_grid", "res_ext_grid")):
+        if not len(m[et]):
+            continue
+        q, p = m[tbl].q_mvar.values, m[tbl].p_mw.values
+        if "min_q_mvar" in m[et]:
+            q_viol = max(q_viol, float(np.nanmax(np.maximum(m[et].min_q_mvar.values - q, 0)
+                                                 + np.maximum(q - m[et].max_q_mvar.values, 0))))
+        if "min_p_mw" in m[et]:
+            p_viol = max(p_viol, float(np.nanmax(np.maximum(m[et].min_p_mw.values - p, 0)
+                                                 + np.maximum(p - m[et].max_p_mw.values, 0))))
+    row.update({"max_v_violation_pu": float(v_viol.max()), "max_loading_pct": loading,
+                "max_q_violation_mvar": q_viol, "max_p_violation_mw": p_viol,
+                "cost": poly_cost(m, dispatch_of(m))})
+    row["feasible"] = bool(row["max_v_violation_pu"] <= 1e-4 and loading <= 100.0 + 1e-3
+                           and q_viol <= 1e-3 and p_viol <= 1e-3)
+    return row
+
+
+# ------------------------------------------------------------- summary
+def summarise(df: pd.DataFrame, task: str) -> pd.DataFrame:
+    rows = []
+    for (model, init), g in df.groupby(["model", "init"], sort=False):
+        ok = g[g.converged]
+        r = {"model": model, "init": init, "samples": len(g), "converged_pct": 100.0 * g.converged.mean(),
+             "iterations_mean": ok.iterations.mean() if "iterations" in ok and len(ok) else np.nan,
+             "time_ms_median": g.time_ms.median()}
+        flat = df[(df.init == "flat") & (df.model == "-")].set_index("sample").time_ms
+        r["speedup_vs_flat"] = float(np.median(flat.reindex(g["sample"]).values / g.time_ms.values))
+        if "gap_pct" in g:
+            # The repair route's cost only means something when it is feasible.
+            r["gap_pct_mean"] = (g[g.feasible == True] if init == "repair" else ok).gap_pct.mean()  # noqa: E712
+        if "solution_err_vm" in g:
+            r["solution_err_vm_max"] = ok.solution_err_vm.max()
+        if init == "repair":
+            r["feasible_pct"] = 100.0 * (g.feasible == True).mean()  # noqa: E712
+            for c in ("max_v_violation_pu", "max_loading_pct", "max_q_violation_mvar", "max_p_violation_mw"):
+                r[c + "_mean"] = ok[c].mean()
+        rows.append(r)
+    return pd.DataFrame(rows)
+
+
+# ---------------------------------------------------------------- main
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--task", choices=["pf", "opf"], default="pf")
+    p.add_argument("--case", required=True)
+    p.add_argument("--models", default=None, help="Comma list (default: models in configs/warmstart.yaml)")
+    p.add_argument("--ckpt", default=None, help="Checkpoint file (only with a single model)")
+    p.add_argument("--ckpt-root", default=None, help="Default: checkpoints/<task>")
+    p.add_argument("--samples", type=int, default=None, help="Test steps rebuilt (default: config max_samples)")
+    p.add_argument("--trials", type=int, default=None, help="Timing repetitions per PF solve (median kept)")
+    p.add_argument("--max-iter", type=int, default=None)
+    p.add_argument("--out", default=None)
+    args = p.parse_args()
+
+    case = args.case if args.case.startswith("case") else f"case{args.case}"
+    with open(os.path.join(ROOT, "configs", "warmstart.yaml")) as fh:
+        wcfg = yaml.safe_load(fh) or {}
+    bench = (wcfg.get("evaluation", {}) or {}).get("benchmark", {}) or {}
+    with open(os.path.join(ROOT, "configs", "training.yaml")) as fh:
+        tcfg = yaml.safe_load(fh)
+    n_samples = args.samples or int(bench.get("max_samples", 50))
+    trials = args.trials or int(bench.get("solver_trials", 3))
+    max_iter = args.max_iter or int(bench.get("max_iterations", 100))
+    models = args.models.split(",") if args.models else list(wcfg.get("models", []))
+    if args.ckpt and len(models) != 1:
+        sys.exit("--ckpt needs exactly one model in --models")
+    ckpt_root = args.ckpt_root or os.path.join(ROOT, "checkpoints", args.task)
+
+    prep_dir = os.path.join(PROCESSED_DIR, args.task, case)
+    raw_dir = os.path.join(ROOT, "data", "raw", args.task, case)
+    with open(os.path.join(prep_dir, "normalization.json")) as fh:
+        norm = json.load(fh)
+    with open(os.path.join(raw_dir, f"{case}_dataset_meta.json")) as fh:
+        meta = json.load(fh)
+    cfg = load_data_config()
+    task_cfg = (cfg.get("tasks", {}) or {}).get(args.task, {}) or {}
+    cfg["strict_limits"] = bool(task_cfg.get("strict_limits", cfg.get("strict_limits", True)))
+    T, fractions = int(meta["time_steps"]), [float(f) for f in meta["fractions"]]
+    s_base = float(norm["s_base"])
+
+    # 1. Predictions of every model on the test split.
+    preds = {}
+    for name in models:
+        ckpt = args.ckpt or find_checkpoint(ckpt_root, name, case)
+        if not ckpt:
+            print(f"  [skip] {name}: no checkpoint under {os.path.relpath(ckpt_root, ROOT)}")
+            continue
+        idx, out = predict_test(load_model(name, ckpt), args.task, case, int(tcfg["data"]["seq_len"]), s_base)
+        preds[name] = (dict(zip(idx.tolist(), range(len(idx)))), out)
+        print(f"  {name}: {len(idx)} test predictions, {out['infer_ms']:.2f} ms/sample ({os.path.relpath(ckpt, ROOT)})")
+    if not preds:
+        sys.exit("No trained model found.")
+
+    # 2. The same test steps for every model, spread evenly over the split.
+    common = sorted(set.intersection(*[set(m) for m, _ in preds.values()]))
+    pick = [common[i] for i in np.unique(np.linspace(0, len(common) - 1, min(n_samples, len(common))).astype(int))]
+    seg, tpos = test_positions(prep_dir, T)
+    targets = torch.load(os.path.join(prep_dir, "test_targets.pt"), weights_only=True).numpy()
+    # Gap denominator: the step's own optimum, floored at 5 % of the mean test
+    # cost, so steps whose optimum is close to zero (all demand met by free
+    # renewables) do not blow the relative gap up.
+    obj = torch.load(os.path.join(prep_dir, "test_objective.pt"), weights_only=True).numpy().astype(float)
+    cost_floor = 0.05 * float(np.nanmean(np.abs(obj))) if np.isfinite(obj).any() else 1.0
+
+    def gap_pct(cost, ref):
+        return 100.0 * (cost - ref) / max(abs(ref), cost_floor) if cost is not None and np.isfinite(cost) else np.nan
+    print(f"Warm-start | task={args.task} case={case} | {len(pick)} test steps | models={list(preds)}")
+
+    rows, dropped = [], 0
+    for fi, frac in enumerate(fractions):
+        rows_here = [r for r in pick if seg[r] == fi]
+        if not rows_here:
+            continue
+        by_t = {int(tpos[r]): r for r in rows_here}
+        for t, net, res in rebuild_steps(args.task, case, frac, T, sorted(by_t), cfg):
+            r = by_t[t]
+            if args.task == "pf":
+                try:
+                    pin_to_label(net, targets[r], s_base)
+                except Exception:
+                    dropped += 1
+                    continue
+            ref_vm = targets[r, :, TargetIndices.VM] + 1.0
+            ref_va = targets[r, :, TargetIndices.VA]
+            vm, va = net.res_bus.vm_pu.values, np.deg2rad(net.res_bus.va_degree.values)
+            if np.abs(vm - ref_vm).max() > MATCH_TOL_VM or np.abs(va - ref_va).max() > MATCH_TOL_VA:
+                dropped += 1
                 continue
-                
-            model = MODEL_REGISTRY[model_name].load_from_checkpoint(ckpt, strict=False)
-            model.to(device)
-            model.eval()
-            
-            # Limit samples for speed (since this is sequential per-sample solver evaluation)
-            MAX_SAMPLES = args.samples if args.samples is not None else bench_cfg.get('max_samples', 50)
-            sample_count = 0
-            
-            with torch.no_grad():
-                batch_size = dm.batch_size
-                total_batches = min(len(test_loader), int(np.ceil(MAX_SAMPLES / batch_size)))
-                desc_batch = f"  {model_name}"
-                desc_batch = f"{desc_batch:<25}"
-                for batch in tqdm(test_loader, desc=desc_batch, total=total_batches, leave=False,
-                                  bar_format="{desc}: {percentage:3.0f}%|{bar}| {n}/{total} batches",
-                                  unit="batch"):
-                    if sample_count >= MAX_SAMPLES:
-                        break
-                        
-                    batch = {k: v.to(device) if isinstance(v, torch.Tensor) else v for k, v in batch.items()}
-                    x = batch["features"]
-                    targets = batch["targets"]
-                    edge_index = batch.get("edge_index_seq", batch.get("edge_index"))
-                    
-                    edges_tensor = edge_index
-                    if edge_index is not None:
-                        while isinstance(edges_tensor, list):
-                            edges_tensor = edges_tensor[-1]
-                        if torch.is_tensor(edges_tensor):
-                            while edges_tensor.dim() > 2:
-                                edges_tensor = edges_tensor[0, -1] if edges_tensor.shape[1] > 1 else edges_tensor[0]
-                            if edges_tensor.shape[0] != 2 and edges_tensor.shape[1] == 2:
-                                edges_tensor = edges_tensor.t()
-                    
-                    # Recurrent models require [B, Seq, N, F]
-                    is_recurrent = any(m in model_name for m in ["LSTM", "GRU"])
-                    if is_recurrent and x.dim() == 3:
-                         x = x.unsqueeze(1) # [B, 1, N, F]
-                         # Ensure recurrent models receive a nested list for time iteration if they didn't get one
-                         if torch.is_tensor(edge_index):
-                             model_edge_index = [[edge_index] for _ in range(x.shape[0])]
-                         elif isinstance(edge_index, list) and torch.is_tensor(edge_index[0]):
-                             model_edge_index = [[edge] for edge in edge_index]
-                         else:
-                             model_edge_index = edge_index
-                    else:
-                         model_edge_index = edge_index
+            key = {"sample": r, "frac": frac, "t": t}
+            if args.task == "pf":
+                runs = {("-", i): run_pf(net, i, None, max_iter, trials) for i in ("flat", "dc")}
+                for name, (pos, out) in preds.items():
+                    point = {"vm": out["vm"][pos[r]], "va_rad": out["va_rad"][pos[r]]}
+                    runs[(name, "learned")] = run_pf(net, "learned", point, max_iter, trials)
+                for (name, init), run in runs.items():
+                    row = {**key, "model": name, "init": init, "converged": run["converged"],
+                           "iterations": run["iterations"], "time_ms": run["time_ms"]}
+                    if run["converged"]:
+                        row["solution_err_vm"] = float(np.abs(run["vm"] - ref_vm).max())
+                        row["solution_err_va"] = float(np.abs(run["va_rad"] - ref_va).max())
+                    rows.append(row)
+            else:
+                # The labeller left the OPF-ready network with its solution.
+                ref_cost = float(res.objective)
+                runs = {("-", i): solve_opf(net, i) for i in ("flat", "pf", "dcopf")}
+                for name, (pos, out) in preds.items():
+                    point = {k: out[k][pos[r]] for k in ("vm", "va_rad", "pg_mw", "qg_mvar")}
+                    runs[(name, "learned")] = solve_opf(net, "learned", point)
+                    rep = repair(net, point, max_iter)
+                    rows.append({**key, "model": name, "init": "repair",
+                                 "gap_pct": gap_pct(rep.get("cost"), ref_cost), **rep})
+                for (name, init), run in runs.items():
+                    rows.append({**key, "model": name, "init": init, "converged": run.converged,
+                                 "iterations": run.iterations, "time_ms": run.time_ms,
+                                 "gap_pct": gap_pct(run.cost, ref_cost)})
+        print(f"  frac={frac:.1f}: {len({x['sample'] for x in rows if x['frac'] == frac})}/{len(rows_here)} steps rebuilt")
 
-                    preds = model(x, model_edge_index)
-                    
-                    # Feature extraction (handles whether a sequence dimension exists or not)
-                    if x.dim() == 4: # [B, Seq, N, F]
-                        p_load = x[0, -1, :, FeatureIndices.P_LOAD].cpu().numpy()
-                        q_load = x[0, -1, :, FeatureIndices.Q_LOAD].cpu().numpy()
-                        p_gen = x[0, -1, :, FeatureIndices.P_CONV].cpu().numpy()
-                        p_ren = x[0, -1, :, FeatureIndices.P_REN].cpu().numpy()
-                        q_ren = x[0, -1, :, FeatureIndices.Q_REN].cpu().numpy()
-                    else:
-                        p_load = x[0, :, FeatureIndices.P_LOAD].cpu().numpy()
-                        q_load = x[0, :, FeatureIndices.Q_LOAD].cpu().numpy()
-                        p_gen = x[0, :, FeatureIndices.P_CONV].cpu().numpy()
-                        p_ren = x[0, :, FeatureIndices.P_REN].cpu().numpy()
-                        q_ren = x[0, :, FeatureIndices.Q_REN].cpu().numpy()
-                        
-                    # Get bus-index ordered predictions to ensure alignment with pandapower
-                    if preds.dim() == 4:
-                        pred_vm = preds[0, -1, :, 0].cpu().numpy()
-                        pred_va = preds[0, -1, :, 1].cpu().numpy()
-                    else:
-                        pred_vm = preds[0, :, 0].cpu().numpy()
-                        pred_va = preds[0, :, 1].cpu().numpy()
-                        
-                    if targets.dim() == 4:
-                        target_vm = targets[0, -1, :, TargetIndices.VM].cpu().numpy()
-                        target_va = targets[0, -1, :, TargetIndices.VA].cpu().numpy()
-                    else:
-                        target_vm = targets[0, :, TargetIndices.VM].cpu().numpy()
-                        target_va = targets[0, :, TargetIndices.VA].cpu().numpy()
-                    
-                    
-                    # Denormalize predictions back to physical parameters so the solver doesn't crash on 0.0 p.u voltages
-                    norm_path = os.path.join(PROJECT_ROOT, "data", "prep", case, "normalization.json")
-                    with open(norm_path, 'r') as f:
-                         meta = json.load(f)
-                    
-                    mock_full = np.zeros((x.shape[1] if x.dim() == 3 else x.shape[2], 10))
-                    mock_full[..., TargetIndices.VM] = pred_vm
-                    mock_full[..., TargetIndices.VA] = pred_va
-                    denorm = denormalize_predictions(mock_full[np.newaxis, ...], meta)[0]
-                    
-                    # Also denorm targets to ensure valid metric comparisons
-                    mock_target = np.zeros_like(mock_full)
-                    mock_target[..., TargetIndices.VM] = target_vm
-                    mock_target[..., TargetIndices.VA] = target_va
-                    denorm_t = denormalize_predictions(mock_target[np.newaxis, ...], meta)[0]
-                    
-                    pred_vm_phys = denorm[..., TargetIndices.VM]
-                    pred_va_phys = denorm[..., TargetIndices.VA]
-                    target_vm_phys = denorm_t[..., TargetIndices.VM]
-                    target_va_phys = denorm_t[..., TargetIndices.VA]
+    if not rows:
+        sys.exit("No test step could be rebuilt.")
+    df = pd.DataFrame(rows)
+    summary = summarise(df, args.task)
+    out_dir = args.out or os.path.join(ROOT, "reports", args.task, "warmstart", case)
+    os.makedirs(out_dir, exist_ok=True)
+    df.to_csv(os.path.join(out_dir, "samples.csv"), index=False)
+    summary.to_csv(os.path.join(out_dir, "summary.csv"), index=False)
+    pd.set_option("display.width", 200)
+    print(summary.to_string(index=False, float_format=lambda v: f"{v:.4g}"))
+    if dropped:
+        print(f"  {dropped} steps did not reproduce their label and were left out")
+    print(f"Saved -> {os.path.relpath(out_dir, ROOT)}")
+    return summary
 
-                    active_edges = None
-                    if edges_tensor is not None and torch.is_tensor(edges_tensor):
-                         if edges_tensor.dim() == 2 and edges_tensor.shape[0] == 2:
-                              u_arr = edges_tensor[0].cpu().numpy()
-                              v_arr = edges_tensor[1].cpu().numpy()
-                              active_edges = set(zip(u_arr, v_arr))
-                    
-                    try:
-                        res = evaluator.evaluate_sample(
-                            p_load=p_load, q_load=q_load, 
-                            p_gen=p_gen, p_ren=p_ren, q_ren=q_ren, active_edges=active_edges,
-                            pred_vm=pred_vm_phys, pred_va=pred_va_phys,
-                            target_vm=target_vm_phys, target_va=target_va_phys
-                        )
-                        
-                        # Map internal keys to concise professional labels
-                        METHOD_MAP = {
-                            "FLAT": "Generic Flat Start (1.0 p.u., 0°)",
-                            "DC": "Linearized DC Start",
-                            "RESULTS": "Physics-Informed GNN"
-                        }
-                        
-                        for init_method, metrics in res.items():
-                            all_results.append({
-                                "Case": case,
-                                "Model": model_name,
-                                "InitMethod": METHOD_MAP.get(init_method.upper(), init_method.upper()),
-                                "Time_ms": metrics['time_ms'],
-                                "Iterations": metrics['iterations'],
-                                "MAE_VM": metrics['mae_vm'],
-                                "Success": metrics['success']
-                            })
-                    except Exception as e:
-                        import traceback
-                        traceback.print_exc()
-                        print(f"Evaluation error: {e}")
-                        
-                    sample_count += 1
-                    
-        if all_results:
-            df = pd.DataFrame(all_results)
-            # Filter failed solves
-            df = df[df['Success'] == True]
-            
-            # Create a summary table by averaging across samples
-            df_summary = df.groupby(["Model", "InitMethod"]).agg({
-                "Time_ms": "mean",
-                "Iterations": "mean",
-                "MAE_VM": "mean"
-            }).reset_index()
-            
-            print("\n" + "="*80)
-            print(f"WARM-START BENCHMARK SUMMARY: {case.upper()}")
-            print("="*80)
-            # Formatting to make it beautiful
-            print(df_summary.to_string(index=False, float_format=lambda x: f"{x:.4f}"))
-            print("="*80 + "\n")
-            
-            csv_path = os.path.join(output_dir, f"{case}_warmstart_metrics.csv")
-            df.to_csv(csv_path, index=False)
-            
-            # Save the summary table to CSV as well
-            summary_csv_path = os.path.join(output_dir, f"{case}_warmstart_summary.csv")
-            df_summary.to_csv(summary_csv_path, index=False)
-            
-            plot_warmstart_metrics(df, case, output_dir)
-            print(f"[{case}] Detailed full-sample results and plots saved to {output_dir}")
-            
-            global_results.extend(all_results)
-
-    if global_results:
-        global_df = pd.DataFrame(global_results)
-        cross_case_dir = os.path.join(PROJECT_ROOT, "reports", "benchmarks", "warm_start")
-        plot_cross_case_scaling(global_df, cross_case_dir)
 
 if __name__ == "__main__":
     main()
