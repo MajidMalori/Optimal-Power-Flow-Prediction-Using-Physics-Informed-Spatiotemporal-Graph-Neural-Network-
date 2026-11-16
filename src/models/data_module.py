@@ -5,12 +5,48 @@ from torch.utils.data import Dataset, DataLoader
 import lightning as L
 
 
+def edge_index_from_ybus(ybus: torch.Tensor) -> torch.Tensor:
+    """Edges = off-diagonal non-zeros of Ybus (lines and transformers)."""
+    off = torch.abs(ybus).clone()
+    off.fill_diagonal_(0)
+    return (off > 1e-6).nonzero().t().contiguous()
+
+
+class _TopologyEdges:
+    """Edge index per topology id (0 = base), built once from the Ybus stack so
+    the base graph and switched graphs are constructed the same way."""
+    def __init__(self, ybus_base, contingencies, adj):
+        self._cache = {0: adj if ybus_base is None else edge_index_from_ybus(ybus_base)}
+        self._cont = contingencies
+
+    def __call__(self, topo_id: int) -> torch.Tensor:
+        if topo_id not in self._cache:
+            self._cache[topo_id] = edge_index_from_ybus(self._cont[topo_id - 1])
+        return self._cache[topo_id]
+
+
+def valid_window_starts(valid, segment_ids, seq_len: int) -> torch.Tensor:
+    """Start indices of windows of ``seq_len`` steps that are all valid and
+    lie inside one renewable-fraction segment."""
+    n = len(valid)
+    if n < seq_len:
+        return torch.zeros(0, dtype=torch.long)
+    ok = valid.bool()
+    if seq_len == 1:
+        return ok.nonzero().flatten()
+    win_ok = ok.unfold(0, seq_len, 1).all(dim=1)
+    seg = segment_ids.unfold(0, seq_len, 1)
+    same_seg = (seg == seg[:, :1]).all(dim=1)
+    return (win_ok & same_seg).nonzero().flatten()
+
+
 class PowerFlowDataset(Dataset):
     """
     Dataset for spatial-only models (StandardGCN, DynamicGCN, PIGCN).
     Returns individual timesteps.
     """
-    def __init__(self, features, targets, topology_ids, ybus_base, contingencies, cont_timesteps, adj):
+    def __init__(self, features, targets, topology_ids, ybus_base, contingencies, cont_timesteps, adj,
+                 valid=None, segment_ids=None):
         self.features = features
         self.targets = targets
         self.topology_ids = topology_ids
@@ -18,23 +54,20 @@ class PowerFlowDataset(Dataset):
         self.contingencies = contingencies
         self.cont_timesteps = cont_timesteps
         self.adj = adj
+        n = len(features)
+        valid = torch.ones(n, dtype=torch.bool) if valid is None else valid
+        segment_ids = torch.zeros(n, dtype=torch.long) if segment_ids is None else segment_ids
+        self.index = valid_window_starts(valid, segment_ids, 1)
+        self._edges = _TopologyEdges(ybus_base, contingencies, adj)
 
     def __len__(self):
-        return len(self.features)
+        return len(self.index)
 
     def _get_edge_index(self, idx):
-        topo_id = self.topology_ids[idx].item()
-        if topo_id == 0 or len(self.contingencies) == 0:
-            return self.adj
-        else:
-            # Reconstruct adjacency from contingency Ybus
-            ybus = self.contingencies[topo_id - 1]
-            ybus_abs = torch.abs(ybus)
-            ybus_abs.fill_diagonal_(0)
-            edge_index = (ybus_abs > 1e-6).nonzero().t().contiguous()
-            return edge_index
+        return self._edges(int(self.topology_ids[idx].item()))
 
-    def __getitem__(self, idx):
+    def __getitem__(self, i):
+        idx = int(self.index[i])
         return {
             "features": self.features[idx],
             "targets": self.targets[idx],
@@ -48,7 +81,8 @@ class SpatioTemporalDataset(Dataset):
     Dataset for spatio-temporal models (LSTM/GRU).
     Returns sequences of length `seq_len`.
     """
-    def __init__(self, features, targets, topology_ids, ybus_base, contingencies, cont_timesteps, adj, seq_len):
+    def __init__(self, features, targets, topology_ids, ybus_base, contingencies, cont_timesteps, adj, seq_len,
+                 valid=None, segment_ids=None):
         self.features = features
         self.targets = targets
         self.topology_ids = topology_ids
@@ -57,22 +91,20 @@ class SpatioTemporalDataset(Dataset):
         self.cont_timesteps = cont_timesteps
         self.adj = adj
         self.seq_len = seq_len
+        n = len(features)
+        valid = torch.ones(n, dtype=torch.bool) if valid is None else valid
+        segment_ids = torch.zeros(n, dtype=torch.long) if segment_ids is None else segment_ids
+        self.index = valid_window_starts(valid, segment_ids, seq_len)
+        self._edges = _TopologyEdges(ybus_base, contingencies, adj)
 
     def __len__(self):
-        return len(self.features) - self.seq_len + 1
+        return len(self.index)
 
     def _get_edge_index(self, idx):
-        topo_id = self.topology_ids[idx].item()
-        if topo_id == 0 or len(self.contingencies) == 0:
-            return self.adj
-        else:
-            ybus = self.contingencies[topo_id - 1]
-            ybus_abs = torch.abs(ybus)
-            ybus_abs.fill_diagonal_(0)
-            edge_index = (ybus_abs > 1e-6).nonzero().t().contiguous()
-            return edge_index
+        return self._edges(int(self.topology_ids[idx].item()))
 
-    def __getitem__(self, idx):
+    def __getitem__(self, i):
+        idx = int(self.index[i])
         feat_seq = self.features[idx : idx + self.seq_len]
         # Target is the prediction for the end of the sequence
         # targets shape: (T, num_nodes, num_features)
@@ -90,9 +122,12 @@ class SpatioTemporalDataset(Dataset):
 
 
 class PowerFlowDataModule(L.LightningDataModule):
-    def __init__(self, data_dir: str, case_name: str, batch_size: int = 32, seq_len: int = 1):
+    def __init__(self, data_dir: str, case_name: str, batch_size: int = 32, seq_len: int = 1, task: str = None):
         super().__init__()
-        self.data_dir = os.path.join(data_dir, case_name)
+        # New layout: data/prep/<task>/<case>; old layout data/prep/<case> still works.
+        task_dir = os.path.join(data_dir, task, case_name) if task else None
+        self.task = task
+        self.data_dir = task_dir if task_dir and os.path.isdir(task_dir) else os.path.join(data_dir, case_name)
         self.batch_size = batch_size
         self.seq_len = seq_len
         self.meta = {}
@@ -118,31 +153,28 @@ class PowerFlowDataModule(L.LightningDataModule):
         self.branch_to = torch.load(bt_path, weights_only=True) if os.path.exists(bt_path) else torch.tensor([], dtype=torch.int64)
         self.branch_max_s_pu = torch.load(bm_path, weights_only=True) if os.path.exists(bm_path) else torch.tensor([], dtype=torch.float32)
 
+        def load_split(split):
+            d = self.data_dir
+            f = torch.load(os.path.join(d, f'{split}_features.pt'), weights_only=True)
+            t = torch.load(os.path.join(d, f'{split}_targets.pt'), weights_only=True)
+            topo = torch.load(os.path.join(d, f'{split}_topology_ids.pt'), weights_only=True)
+            vp, sp = os.path.join(d, f'{split}_valid.pt'), os.path.join(d, f'{split}_segment_ids.pt')
+            valid = torch.load(vp, weights_only=True) if os.path.exists(vp) else None
+            seg = torch.load(sp, weights_only=True).long() if os.path.exists(sp) else None
+            return f, t, topo, valid, seg
+
+        def make(split):
+            f, t, topo, valid, seg = load_split(split)
+            args = (f, t, topo, self.ybus_base, self.contingencies, self.cont_timesteps, self.adj)
+            if self.seq_len > 1:
+                return SpatioTemporalDataset(*args, self.seq_len, valid=valid, segment_ids=seg)
+            return PowerFlowDataset(*args, valid=valid, segment_ids=seg)
+
         if stage == 'fit' or stage is None:
-            train_f = torch.load(os.path.join(self.data_dir, 'train_features.pt'), weights_only=True)
-            train_t = torch.load(os.path.join(self.data_dir, 'train_targets.pt'), weights_only=True)
-            train_topo = torch.load(os.path.join(self.data_dir, 'train_topology_ids.pt'), weights_only=True)
-            
-            val_f = torch.load(os.path.join(self.data_dir, 'val_features.pt'), weights_only=True)
-            val_t = torch.load(os.path.join(self.data_dir, 'val_targets.pt'), weights_only=True)
-            val_topo = torch.load(os.path.join(self.data_dir, 'val_topology_ids.pt'), weights_only=True)
-
-            if self.seq_len > 1:
-                self.train_dataset = SpatioTemporalDataset(train_f, train_t, train_topo, self.ybus_base, self.contingencies, self.cont_timesteps, self.adj, self.seq_len)
-                self.val_dataset = SpatioTemporalDataset(val_f, val_t, val_topo, self.ybus_base, self.contingencies, self.cont_timesteps, self.adj, self.seq_len)
-            else:
-                self.train_dataset = PowerFlowDataset(train_f, train_t, train_topo, self.ybus_base, self.contingencies, self.cont_timesteps, self.adj)
-                self.val_dataset = PowerFlowDataset(val_f, val_t, val_topo, self.ybus_base, self.contingencies, self.cont_timesteps, self.adj)
-
+            self.train_dataset = make('train')
+            self.val_dataset = make('val')
         if stage == 'test' or stage is None:
-            test_f = torch.load(os.path.join(self.data_dir, 'test_features.pt'), weights_only=True)
-            test_t = torch.load(os.path.join(self.data_dir, 'test_targets.pt'), weights_only=True)
-            test_topo = torch.load(os.path.join(self.data_dir, 'test_topology_ids.pt'), weights_only=True)
-            
-            if self.seq_len > 1:
-                self.test_dataset = SpatioTemporalDataset(test_f, test_t, test_topo, self.ybus_base, self.contingencies, self.cont_timesteps, self.adj, self.seq_len)
-            else:
-                self.test_dataset = PowerFlowDataset(test_f, test_t, test_topo, self.ybus_base, self.contingencies, self.cont_timesteps, self.adj)
+            self.test_dataset = make('test')
 
     def collate_fn(self, batch):
         """Custom collate function to handle variable-sized edge indices."""

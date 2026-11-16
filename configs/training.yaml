@@ -1,4 +1,5 @@
 data:
+  task: "pf"            # pf | opf  -> reads data/prep/<task>/<case>
   data_dir: "data/prep"
   case_name: "case33"
   batch_size: 32

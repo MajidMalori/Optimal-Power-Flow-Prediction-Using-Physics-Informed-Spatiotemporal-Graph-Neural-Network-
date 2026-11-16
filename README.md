@@ -452,7 +452,7 @@ For a comprehensive step-by-step setup guide including virtual environments, CUD
 
 ### Prerequisites
 
-- Python 3.11.x (recommended; project tested with 3.11.9)
+- Python 3.12 (revised results produced with 3.12.3; exact versions in `requirements-lock.txt`)
 - CUDA 12.x (for GPU training; CPU-only is supported)
 
 ### Setup

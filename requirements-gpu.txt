@@ -1,38 +1,37 @@
-# Core dependencies for GPU training (CUDA 12.x)
-# Install: pip install -r requirements-gpu.txt
-#
-# PyTorch GPU wheels (CUDA 12.8):
+# GPU training, CUDA 12.8 wheels (Python 3.12, NVIDIA driver >= 570)
+# Install:  python -m pip install -r requirements-gpu.txt
+# Exact versions used for the revised results are in requirements-lock.txt.
 --extra-index-url https://download.pytorch.org/whl/cu128
 
 torch==2.10.0
-torchaudio==2.10.0
-torchvision==0.25.0
-torch-geometric==2.7.0
+torch-geometric==2.8.1
 
-# Lightning
-lightning==2.6.1
-pytorch-lightning==2.6.1
-torchmetrics==1.8.2
+# Training
+lightning==2.6.6
+torchmetrics==1.9.0
 
-# Data & Science
-numpy==1.26.0
+# Data & science
+numpy==2.5.5
 scipy==1.16.3
-numba==0.60.0
-pandas>=2.0.0
-matplotlib==3.10.8
+numba==0.68.1
+pandas==2.3.3
+pandapower==3.3.3
+networkx==3.7
+matplotlib==3.11.2
 seaborn==0.13.2
-pandapower>=2.14.0
-networkx>=3.0
-Pillow>=10.0.0
+pillow==13.0.0
 
-# Experiment Tracking
-wandb==0.25.0
-tensorboard==2.20.0
+# Experiment tracking
+wandb==0.31.0
+tensorboard==2.21.0
 
 # Utilities
-PyYAML==6.0.3
-tqdm==4.67.3
-mealpy==3.0.3
+pyyaml==6.0.3
+tqdm==4.70.1
+mealpy==3.0.2
+
+# Only needed to rebuild src/processing/networks/case57_matpower.json
+pypower==5.1.21
 
 # Testing
-pytest==9.0.2
+pytest==9.2.0

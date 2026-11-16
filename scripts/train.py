@@ -132,7 +132,8 @@ def train_single_model(model_name, case_name, config, group_name):
         data_dir=PROCESSED_DIR,
         case_name=case_name,
         batch_size=run_config['data']['batch_size'],
-        seq_len=actual_seq_len
+        seq_len=actual_seq_len,
+        task=run_config['data'].get('task'),
     )
 
     # 2. Model
@@ -149,13 +150,14 @@ def train_single_model(model_name, case_name, config, group_name):
         group=group_name,
         save_dir=logger_cfg.get('save_dir', 'wandb_logs'),
         config=run_config,
-        tags=[model_name, case_name, group_name, "spatial" if model_name in SPATIAL_MODELS else "recurrent"],
+        tags=[str(run_config['data'].get('task', 'pf')), model_name, case_name, group_name, "spatial" if model_name in SPATIAL_MODELS else "recurrent"],
         anonymous=False
     )
 
     csv_logger = CSVLogger(save_dir=paths.logs_dir, name="lightning")
 
     run_meta = {
+        "task": run_config['data'].get('task', 'pf'),
         "case": case_name,
         "model": model_name,
         "group": group_name,
@@ -168,7 +170,7 @@ def train_single_model(model_name, case_name, config, group_name):
 
     # 5. Callbacks (checkpoints + early stop + recorder)
     # Each session gets its own folder to prevent accidental overwriting.
-    ckpt_dir = os.path.join("checkpoints", group_name, f"{model_name}_{case_name}")
+    ckpt_dir = os.path.join("checkpoints", str(run_config['data'].get('task', 'pf')), group_name, f"{model_name}_{case_name}")
 
     checkpoint_cb = ModelCheckpoint(
         dirpath=ckpt_dir,
@@ -224,6 +226,7 @@ def train_single_model(model_name, case_name, config, group_name):
 def main():
     parser = argparse.ArgumentParser(description="Train Power Flow Models")
     parser.add_argument("--config", type=str, default="configs/training.yaml", help="Path to training config")
+    parser.add_argument("--task", choices=["pf", "opf"], default=None, help="Dataset task (default: data.task in config)")
     parser.add_argument("--case", type=str, default=None, help="Comma separated cases (e.g., '33,57' or 'all')")
     parser.add_argument("--models", type=str, default=None, help="Comma separated models or 'all'")
     parser.add_argument("--epochs", type=int, default=None, help="Override training max epochs")
@@ -232,6 +235,9 @@ def main():
     args = parser.parse_args()
 
     config = load_config(args.config)
+    if args.task:
+        config.setdefault('data', {})['task'] = args.task
+    config.setdefault('data', {}).setdefault('task', 'pf')
     
     if args.epochs is not None:
         if 'trainer' not in config:

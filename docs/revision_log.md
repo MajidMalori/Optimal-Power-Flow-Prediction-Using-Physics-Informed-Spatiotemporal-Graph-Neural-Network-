@@ -27,12 +27,15 @@ Reviewer 3 left only the checklist).
 | F6 | Inputs include noisy abs V / angle at 30 % of buses (PMU) and the solved slack injection. Closer to state estimation than OPF prediction. | feature builder | R1.3, R1.4 | Now per-task flags (`include_pmu`, `include_slack`, `include_dispatch`); OPF defaults to off. Ablation planned. |
 | F7 | Topology ids were numbered per fraction but Ybus matrices were concatenated across fractions in preprocessing, so ids from fraction 0.2 onward pointed at the wrong Ybus in the physics loss. | `scripts/preprocess_data.py` (old) | R1.4 | Fixed: one topology registry per case, shared by all fractions. |
 | F8 | Branch limits converted with S_base = 100 MVA for every case; case33 uses 10 MVA, so its limits were off by 10x. Transformers were left out of the branch list. | old `generate_data.py` | R1.2 | Fixed: `branch_table()` uses each case's S_base and includes transformers. |
-| F9 | Base adjacency used lines only, but switched topologies rebuilt edges from Ybus (lines + transformers), so the graph changed shape between base and switched samples. | `src/models/data_module.py` | R1.10 | Pending: data module to build every graph from Ybus. |
+| F9 | Base adjacency used lines only, but switched topologies rebuilt edges from Ybus (lines + transformers), so the graph changed shape between base and switched samples. | `src/models/data_module.py` | R1.10 | Fixed: every graph (base and switched) is built from its Ybus. |
+| F9b | Temporal windows could span two renewable fractions (fractions are concatenated per split). | `SpatioTemporalDataset` | R1.3 | Fixed: windows must be inside one fraction and contain only valid steps. |
 | F10 | Failed timesteps were left as all-zero rows in the dataset. | old `generate_data.py` (`continue` without masking) | R1.3 | Fixed: `valid` mask saved per step. |
 | F11 | Paper vs code mismatches: L1 loss in Eq. (33) vs MSE in code; exponential LR decay / 500 epochs / patience 50 in paper vs ReduceLROnPlateau / 50 epochs / patience 20 in config; Eq. (32) unweighted vs lambda = 0.1 / 0.01 / 0.01. | `configs/training.yaml`, model files | R1.2 | Pending (manuscript + config). |
 | F12 | CSR in the benchmark is computed on the solved network after NR converges, not on the predicted state. | `src/benchmarks/feasibility_runtime.py` | R1.5 | Pending: report both. |
 | F13 | Stressed-rescue benchmark defaults to 10 states, `max_iter=4`; CSR values look like n = 12. | `scripts/benchmark_ws_stressed_rescue.py` | R1.6 | Pending: larger test sets, seeds, CIs. |
-| F14 | PF labels: conventional generators keep fixed setpoints while load swings 0.3-1.0, so the slack absorbs the mismatch and case118 angle spread reaches about 1.5 rad even at 0 % renewables (base case: 0.57 rad). | Regenerated PF data, 96 steps/fraction | R1.3 | In progress: proportional re-dispatch of conventional units in the PF labeller. |
+| F14 | PF labels: conventional generators keep fixed setpoints while load swings 0.3-1.0, so the slack absorbs the mismatch and case118 angle spread reaches about 1.5 rad even at 0 % renewables (base case: 0.57 rad). | Regenerated PF data, 96 steps/fraction | R1.3 | Fixed: generators re-dispatched in proportion to net demand (`tasks.pf.redispatch`); case118 spread at 0 % is now 0.60 rad. |
+| F16 | PF labels at night-time light load hit over-voltage (> 1.10 p.u.) on case57 once generators follow load; ~25 % of steps were rejected. | case57 PF smoke run | R1.3 | Fixed: the PF labeller tries uniform voltage set-points (1.00, 0.98, 1.02, 0.96, 1.04 p.u.) before rejecting a step; all steps now valid. |
+| F17 | Two tests already failed before any change: `test_models.py::test_standard_gcn` (optimizer gets a parameter with no gradient) and `test_warmstart_e2e.py`. | Ran the suite on the untouched `main` with the new environment. | - | Pending (model refactor). |
 | F15 | Renewable "penetration" changes both installed capacity and the *number* of renewable buses (`int(N * fraction)`). | `configure_renewables` | R1.6, R2.3 | To document in the paper (or decouple). |
 
 ## Measurements
@@ -50,8 +53,21 @@ At 2,880 steps on 8 cores: about 1 h.
 
 ### PF dataset after fixes (96 steps per fraction, smoke run)
 
-All stored samples are within voltage limits. Valid share per fraction: case33 100 %, case57
-92.7-100 %, case118 100 %. Angle spread is still too large on case118 (F14).
+All stored samples are within voltage limits and all steps are valid on case33 / case57 / case118.
+Max angle spread (rad) by renewable fraction 0.0 -> 1.0: case57 0.36 -> 0.75, case118 0.60 -> 1.42.
+
+### OPF dataset (48 steps per fraction, smoke run)
+
+100 % of steps solved on all three cases; all labels within limits. Mean objective falls with
+penetration as expected, e.g. case118: 84,059 (0 %) -> 24,804 (100 %); case57: 26,943 -> 8,689.
+Runtime about 0.75 s per case118 step including overhead, so 2,880 steps x 6 fractions x 3 cases
+is about 2 h on 6 workers.
+
+### Environment
+
+Python 3.12.3, torch 2.10.0, torch-geometric 2.8.1, lightning 2.6.6, numpy 2.5.5, numba 0.68.1,
+pandapower 3.3.3 (`requirements-lock.txt`). Test suite: 192 passed, 2 failed (both failed before
+the changes, see F17).
 
 ## Code changes (branch `claude/project-thread-cue97p`)
 
@@ -62,3 +78,8 @@ All stored samples are within voltage limits. Valid share per fraction: case33 1
 - `src/processing/features.py`: task-specific inputs, zero-mean noise, Ybus per topology.
 - `scripts/generate_data.py`: `--task pf|opf`, parallel workers, outputs to `data/raw/<task>/<case>/`.
 - `configs/data_generation.yaml`: `task`, `tasks.pf/opf`, `strict_limits`, `time_steps: 2880`.
+- `scripts/preprocess_data.py`: `--task`, writes `data/prep/<task>/<case>/` with `valid`, `segment_ids`, `objective`, the topology Ybus stack and the branch table.
+- `src/models/data_module.py`: `task` argument, valid-window indexing, graphs from Ybus.
+- `scripts/train.py`: `--task`; checkpoints under `checkpoints/<task>/`.
+- `requirements-cpu.txt`, `requirements-gpu.txt`, `requirements-lock.txt`: Python 3.12 stack.
+- `tests/test_data_physics.py`: power balance checked on solved targets; new test that every label is within voltage limits.
