@@ -227,29 +227,20 @@ def test_per_bus_target_norm():
     assert bool(m.target_stats_ready) and float(m.target_std[0, 1]) > 0
 
 
-def test_branch_features_and_new_switches():
-    """(g, b) edge features come from -Y_ij of the first topology that has the
-    branch; bus embedding and jumping knowledge change the output, not its shape."""
+
+def test_bus_embedding_and_jumping_knowledge():
+    """Bus embedding and jumping knowledge change the output, not its shape."""
     import torch
     from src.models.base import GridModel
 
-    y = torch.zeros(2, 3, 3, dtype=torch.complex128)
-    y[0, 0, 1] = y[0, 1, 0] = -(1 - 4j)
-    y[1, 1, 2] = y[1, 2, 1] = -(2 - 8j)              # only in topology 1
-    f = GridModel.branch_features(y)
-    scale = (abs(1 - 4j) + abs(2 - 8j)) / 2
-    assert torch.allclose(f[0, 1], torch.tensor([1.0, -4.0]) / scale, atol=1e-6)
-    assert torch.allclose(f[1, 2], torch.tensor([2.0, -8.0]) / scale, atol=1e-6)
-    assert f[0, 2].abs().sum() == 0
-
     ei = torch.tensor([[0, 1, 1, 2], [1, 0, 2, 1]])
     x = torch.randn(2, 3, 4)
-    torch.manual_seed(0)
-    m = GridModel(in_channels=4, hidden=8, num_layers=2, encoder="transformer", num_nodes=3,
-                  node_embedding=3, jk=True, global_context=True, heads=2)
-    m.edge_gb.copy_(f)
-    out = m(x, [ei, ei])
-    assert out.shape == (2, 3, 2)
-    with torch.no_grad():
-        m.bus_embedding.weight.add_(1.0)
-    assert not torch.allclose(out, m(x, [ei, ei]))
+    for enc in ("gcn", "resgcn"):
+        torch.manual_seed(0)
+        m = GridModel(in_channels=4, hidden=8, num_layers=2, encoder=enc, num_nodes=3,
+                      node_embedding=3, jk=True, global_context=True)
+        out = m(x, [ei, ei])
+        assert out.shape == (2, 3, 2)
+        with torch.no_grad():
+            m.bus_embedding.weight.add_(1.0)
+        assert not torch.allclose(out, m(x, [ei, ei]))

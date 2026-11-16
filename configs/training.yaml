@@ -23,7 +23,6 @@ model:
   target_norm: "none"   # none | per_bus (predict deviations from each bus's training mean, scaled by its std)
   node_embedding: 0     # size of a learned per-bus vector appended to the inputs (0 = off)
   jk: false             # output head sees inputs and every layer's output (jumping knowledge)
-  heads: 4              # attention heads (encoder transformer: GT, PIGT, PIGTLSTM)
 
 # Ablation overrides, applied on top of the named model's preset. Use with
 # model.name "GridModel" (or any preset) to switch one component at a time:

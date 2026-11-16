@@ -3,8 +3,8 @@
 from .data_module import PowerFlowDataModule
 
 
-SPATIAL_MODELS = {"StandardGCN", "DynamicGCN", "PIGCN", "MLP", "NodeMLP", "PIMLP", "GT", "PIGT"}
-RECURRENT_MODELS = {"PIGCLSTM", "PIGCGRU", "PIResnetGCLSTM", "PIResnetGCGRU", "PIGTLSTM"}
+SPATIAL_MODELS = {"StandardGCN", "DynamicGCN", "PIGCN", "MLP", "NodeMLP", "PIMLP"}
+RECURRENT_MODELS = {"PIGCLSTM", "PIGCGRU", "PIResnetGCLSTM", "PIResnetGCGRU"}
 
 
 def get_model_registry():
@@ -29,9 +29,6 @@ _EXPORTS = {
     "GridModel": (".base", "GridModel"),
     "MLP": (".base", "MLP"),
     "PIMLP": (".base", "PIMLP"),
-    "GT": (".base", "GT"),
-    "PIGT": (".base", "PIGT"),
-    "PIGTLSTM": (".base", "PIGTLSTM"),
     "NodeMLP": (".base", "NodeMLP"),
 }
 
