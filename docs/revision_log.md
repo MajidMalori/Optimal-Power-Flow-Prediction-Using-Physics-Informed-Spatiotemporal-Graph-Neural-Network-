@@ -40,6 +40,7 @@ Reviewer 3 left only the checklist).
 | F19 | The physics weights in `training.yaml` (`physics_loss.lambda_*`) never reached the models: `build_model` did not pass them, so every run used the hard-coded defaults 0.1 / 0.01 / 0.01. | old `scripts/train.py::build_model` | R1.2, R1.4 | Fixed: all `model`, `physics_loss` and `ablation` keys are passed through. |
 | F20 | The voltage-limit loss always used 0.90 / 1.10 p.u., including case33 (limits 0.85 / 1.15). | old model classes never passed `v_min` / `v_max` | R1.2 | Fixed: limits come from `SYSTEM_PHYSICS` per case. |
 | F21 | The seven model files were near-copies with small, undocumented differences (e.g. StandardGCN / PIGCN built `num_layers - 1` GCN layers, the recurrent models `num_layers`). | `src/models/*.py` | R1.4, minor (architecture table) | Replaced by one `GridModel` with presets; every model uses `num_layers` layers. |
+| F22 | pandapower's `runopp` ignores any starting point unless `init="pf"` (PIPS resets x0 to the bound midpoint). Using the exact optimum as a warm start (injected via `src/benchmarks/opf_warmstart.py`) helps on case57 (12 vs 16 iterations, flat) but hurts on case118 (33 vs 18; noisy prediction 51). Likely cause: interior-point methods need an interior x0 and duals are not warm-started. | `src/benchmarks/opf_warmstart.py`, one-sample test per case | R1.5, R1.6 | Open: try pushing the point into the interior, or a solver with proper warm start (e.g. Ipopt). Affects the OPF paper's speed-up claim. |
 | F15 | Renewable "penetration" changes both installed capacity and the *number* of renewable buses (`int(N * fraction)`). | `configure_renewables` | R1.6, R2.3 | To document in the paper (or decouple). |
 
 ## Measurements
@@ -96,3 +97,4 @@ generation started 10:17 UTC.
 - `src/models/physics_loss.py`: OPF mode (power balance against predicted dispatch minus load).
 - `configs/training.yaml`: `data.task`, `model.data_loss`, `ablation:` overrides.
 - `tests/test_models.py`: every preset, ablation switches, OPF outputs, input mask, legacy argument names.
+- `src/benchmarks/opf_warmstart.py`: AC-OPF from flat / pf / dcopf / learned starting points (see F22).
