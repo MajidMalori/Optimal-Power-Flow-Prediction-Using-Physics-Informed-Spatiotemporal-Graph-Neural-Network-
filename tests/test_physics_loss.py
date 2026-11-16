@@ -117,6 +117,11 @@ def test_generator_inputs_present(path):
     x = np.load(path)
     if x.shape[2] < FI.NUM_FEATURES:
         pytest.skip("dataset generated before generator inputs were added")
+    # Steps where the solver failed are stored as all-zero rows and are dropped
+    # by preprocessing (valid mask), so only the valid steps are checked.
+    valid_path = path.replace("_features_", "_valid_")
+    if os.path.exists(valid_path):
+        x = x[np.load(valid_path).astype(bool)]
     assert np.all(x[:, :, FI.IS_SLACK].sum(1) == 1), "exactly one slack bus per sample"
     gen = (x[:, :, FI.IS_SLACK] + x[:, :, FI.IS_PV]) > 0
     assert np.all(x[:, :, FI.PG_MAX][gen] > 0), "every generator bus has a positive P limit"
