@@ -22,12 +22,23 @@ plt.rcParams.update({
 })
 
 
+
+def _load_valid(path):
+    """Solved states (targets) of one fraction, keeping only valid time steps.
+    Targets share the feature column layout but are noise-free and hold the
+    solved dispatch for both PF and OPF data."""
+    arr = np.array(np.load(path, mmap_mode='r'))
+    vpath = path.replace('_targets_', '_valid_')
+    if os.path.exists(vpath):
+        arr = arr[np.load(vpath).astype(bool)]
+    return arr
+
 def plot_physics_health(config, case_name: str, output_path: str) -> str:
     """
     Create professional physics health visualization.
     """
     data_dir = os.path.join(config.get('output_dir', 'data/raw'), case_name)
-    feature_pattern = os.path.join(data_dir, f"{case_name}_features_frac*.npy")
+    feature_pattern = os.path.join(data_dir, f"{case_name}_targets_frac*.npy")
     feature_files = sorted(glob.glob(feature_pattern))
     
     if not feature_files:
@@ -42,7 +53,7 @@ def plot_physics_health(config, case_name: str, output_path: str) -> str:
     # Load voltage data from all files
     all_voltages = []
     for f in feature_files:
-        features = np.array(np.load(f, mmap_mode='r'))  # [samples, buses, 10]
+        features = _load_valid(f)  # [samples, buses, 10]
         vm = features[:, :, FeatureIndices.VM]  # Voltage magnitude in p.u.
         all_voltages.append(vm)
     

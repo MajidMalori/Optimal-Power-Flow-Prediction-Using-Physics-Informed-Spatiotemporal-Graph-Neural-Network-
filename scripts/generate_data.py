@@ -184,6 +184,7 @@ def main():
     p.add_argument("--fractions", default=None, help="Comma list, e.g. '0.0,0.5,1.0'")
     p.add_argument("--workers", type=int, default=None, help="Parallel worker processes (default: CPUs - 1)")
     p.add_argument("--regenerate-scenarios", action="store_true", help="Ignore cached scenarios")
+    p.add_argument("--no-plots", action="store_true", help="Skip the data plots in reports/<task>/data/raw")
     args = p.parse_args()
 
     cfg = load_config()
@@ -220,6 +221,17 @@ def main():
         if results[c]:
             out = save_case(task, c, results[c], cfg)
             print(f"Saved {c} -> {os.path.relpath(out, ROOT)}")
+
+    saved = [c for c in cases if results[c]]
+    if saved and not args.no_plots:
+        try:
+            from src.visualization.plot_consolidator import generate_all_data_plots
+            plot_cfg = dict(cfg)
+            plot_cfg["output_dir"] = os.path.join(ROOT, cfg.get("output_dir", "data/raw"), task)
+            buses = [int(c.replace("case", "")) for c in saved]
+            generate_all_data_plots(plot_cfg, buses, os.path.join(ROOT, "reports", task, "data", "raw"))
+        except Exception as e:
+            print(f"Plot generation error: {e}")
 
 
 if __name__ == "__main__":

@@ -25,12 +25,23 @@ plt.rcParams.update({
     'grid.linestyle': '--',
 })
 
+
+def _load_valid(path):
+    """Solved states (targets) of one fraction, keeping only valid time steps.
+    Targets share the feature column layout but are noise-free and hold the
+    solved dispatch for both PF and OPF data."""
+    arr = np.array(np.load(path, mmap_mode='r'))
+    vpath = path.replace('_targets_', '_valid_')
+    if os.path.exists(vpath):
+        arr = arr[np.load(vpath).astype(bool)]
+    return arr
+
 def plot_system_efficiency(config, case_name: str, output_path: str) -> str:
     """
     Create professional system efficiency visualization.
     """
     data_dir = os.path.join(config.get('output_dir', 'data/raw'), case_name)
-    feature_pattern = os.path.join(data_dir, f"{case_name}_features_frac*.npy")
+    feature_pattern = os.path.join(data_dir, f"{case_name}_targets_frac*.npy")
     feature_files = sorted(glob.glob(feature_pattern))
     
     if not feature_files:
@@ -56,7 +67,7 @@ def plot_system_efficiency(config, case_name: str, output_path: str) -> str:
         except:
             continue
             
-        features = np.load(f)
+        features = _load_valid(f)
         
         p_load = features[:, :, FeatureIndices.P_LOAD]
         p_ext = features[:, :, FeatureIndices.P_EXT_GRID]

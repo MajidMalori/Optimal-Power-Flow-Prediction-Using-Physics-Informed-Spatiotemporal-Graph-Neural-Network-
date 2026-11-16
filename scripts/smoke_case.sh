@@ -11,8 +11,8 @@ mkdir -p logs
 T=72; F=0.0,0.5,1.0
 
 step() { echo; echo "=== case$C: $1 ==="; }
-step "generate PF data";   python -u scripts/generate_data.py --task pf  --case "$C" --timesteps $T --fractions $F --workers 3 2>&1 | tee "logs/smoke_gen_pf_$C.log"
-step "generate OPF data";  python -u scripts/generate_data.py --task opf --case "$C" --timesteps $T --fractions $F --workers 3 2>&1 | tee "logs/smoke_gen_opf_$C.log"
+step "generate PF data";   python -u scripts/generate_data.py --task pf  --case "$C" --timesteps $T --fractions $F --workers 3 --no-plots 2>&1 | tee "logs/smoke_gen_pf_$C.log"
+step "generate OPF data";  python -u scripts/generate_data.py --task opf --case "$C" --timesteps $T --fractions $F --workers 3 --no-plots 2>&1 | tee "logs/smoke_gen_opf_$C.log"
 step "preprocess PF";      python -u scripts/preprocess_data.py --task pf  --case "$C" --no-plots 2>&1 | tee "logs/smoke_prep_pf_$C.log"
 step "preprocess OPF";     python -u scripts/preprocess_data.py --task opf --case "$C" --no-plots 2>&1 | tee "logs/smoke_prep_opf_$C.log"
 step "train PF models";    python -u scripts/train.py --task pf  --case "$C" --models all --epochs 2 --offline 2>&1 | tee "logs/smoke_train_pf_$C.log"
