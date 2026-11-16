@@ -3,7 +3,7 @@
 from .data_module import PowerFlowDataModule
 
 
-SPATIAL_MODELS = {"StandardGCN", "DynamicGCN", "PIGCN", "MLP", "NodeMLP"}
+SPATIAL_MODELS = {"StandardGCN", "DynamicGCN", "PIGCN", "MLP", "NodeMLP", "PIMLP"}
 RECURRENT_MODELS = {"PIGCLSTM", "PIGCGRU", "PIResnetGCLSTM", "PIResnetGCGRU"}
 
 
@@ -28,6 +28,7 @@ _EXPORTS = {
     "PhysicsLoss": (".physics_loss", "PhysicsLoss"),
     "GridModel": (".base", "GridModel"),
     "MLP": (".base", "MLP"),
+    "PIMLP": (".base", "PIMLP"),
     "NodeMLP": (".base", "NodeMLP"),
 }
 

@@ -387,6 +387,9 @@ PRESETS: dict[str, dict] = {
     # Baselines requested by the reviewers (R1.8)
     "MLP":            dict(encoder="mlp_global", graph="static", temporal="none", physics=False),
     "NodeMLP":        dict(encoder="mlp",        graph="static", temporal="none", physics=False),
+    # Whole-grid MLP trained with the same physics loss, to separate the effect
+    # of the physics term from that of the graph encoder.
+    "PIMLP":          dict(encoder="mlp_global", graph="static", temporal="none", physics=True),
 }
 
 
