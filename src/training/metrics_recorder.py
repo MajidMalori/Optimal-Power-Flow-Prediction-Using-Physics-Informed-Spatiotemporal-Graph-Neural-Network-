@@ -31,8 +31,8 @@ class RecorderPaths:
     logs_dir: str
 
     @staticmethod
-    def for_run(project_root: str, case_name: str, model_name: str) -> "RecorderPaths":
-        run_dir = os.path.join(project_root, "reports", "training", case_name, model_name)
+    def for_run(project_root: str, case_name: str, model_name: str, task: str = "pf") -> "RecorderPaths":
+        run_dir = os.path.join(project_root, "reports", task, "training", case_name, model_name)
         return RecorderPaths(
             run_dir=run_dir,
             csv_dir=os.path.join(run_dir, "csv"),

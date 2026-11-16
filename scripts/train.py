@@ -129,7 +129,7 @@ def train_single_model(model_name, case_name, config, group_name):
     model = build_model(run_config, num_nodes=num_nodes)
 
     # 3. Outputs
-    paths = RecorderPaths.for_run(PROJECT_ROOT, case_name, model_name)
+    paths = RecorderPaths.for_run(PROJECT_ROOT, case_name, model_name, str(run_config['data'].get('task', 'pf')))
     paths.ensure()
 
     # 4. Loggers
@@ -203,10 +203,11 @@ def train_single_model(model_name, case_name, config, group_name):
 
     # 9. Plots (training-only)
     metrics_csv = recorder_cb.metrics_csv_path
-    plot_loss_curves(metrics_csv, os.path.join(paths.figures_dir, "loss_curves.png"))
-    plot_lr_curve(metrics_csv, os.path.join(paths.figures_dir, "lr.png"))
-    plot_timing(metrics_csv, os.path.join(paths.figures_dir, "timing.png"))
-    plot_test_metrics(os.path.join(paths.csv_dir, "test_metrics.csv"), os.path.join(paths.figures_dir, "test_metrics.png"))
+    if not run_config.get('_no_plots'):
+        plot_loss_curves(metrics_csv, os.path.join(paths.figures_dir, "loss_curves.png"))
+        plot_lr_curve(metrics_csv, os.path.join(paths.figures_dir, "lr.png"))
+        plot_timing(metrics_csv, os.path.join(paths.figures_dir, "timing.png"))
+        plot_test_metrics(os.path.join(paths.csv_dir, "test_metrics.csv"), os.path.join(paths.figures_dir, "test_metrics.png"))
 
     # 10. Close W&B run cleanly before starting the next model
     wandb.finish()
@@ -221,6 +222,7 @@ def main():
     parser.add_argument("--models", type=str, default=None, help="Comma separated models or 'all'")
     parser.add_argument("--epochs", type=int, default=None, help="Override training max epochs")
     parser.add_argument("--offline", action="store_true", help="Force W&B offline mode (fast, sync later)")
+    parser.add_argument("--no-plots", action="store_true", help="Skip training figures (CSV metrics are still written)")
     parser.add_argument("--online", action="store_true", help="Force W&B online mode (live cloud sync)")
     args = parser.parse_args()
 
@@ -228,6 +230,8 @@ def main():
     if args.task:
         config.setdefault('data', {})['task'] = args.task
     config.setdefault('data', {}).setdefault('task', 'pf')
+    task = str(config['data']['task'])
+    config['_no_plots'] = bool(args.no_plots)
     
     if args.epochs is not None:
         if 'trainer' not in config:
@@ -256,7 +260,7 @@ def main():
     # ── Resolve models ───────────────────────────────────────────────────
     if args.models:
         if args.models.lower() == 'all':
-            models_to_train = list(MODEL_REGISTRY.keys())
+            models_to_train = [m for m in MODEL_REGISTRY if m != 'GridModel']  # GridModel is the configurable base, not a preset
         else:
             models_to_train = [m.strip() for m in args.models.split(',')]
     else:
@@ -272,7 +276,7 @@ def main():
     import shutil
     for case_name in cases:
         # Clear out old training reports for this case
-        report_dir = os.path.join(PROJECT_ROOT, "reports", "training", case_name)
+        report_dir = os.path.join(PROJECT_ROOT, "reports", task, "training", case_name)
         if os.path.exists(report_dir):
             shutil.rmtree(report_dir)
             
@@ -290,13 +294,13 @@ def main():
                 continue
 
         # Case summary (training-only)
-        case_dir = os.path.join(PROJECT_ROOT, "reports", "training", case_name)
+        case_dir = os.path.join(PROJECT_ROOT, "reports", task, "training", case_name)
         summary_dir = os.path.join(case_dir, "summary")
         os.makedirs(summary_dir, exist_ok=True)
         per_model_metrics = {}
         per_model_tests = {}
         for model_name in models_to_train:
-            run_paths = RecorderPaths.for_run(PROJECT_ROOT, case_name, model_name)
+            run_paths = RecorderPaths.for_run(PROJECT_ROOT, case_name, model_name, task)
             per_model_metrics[model_name] = os.path.join(run_paths.csv_dir, "metrics_epoch.csv")
             per_model_tests[model_name] = os.path.join(run_paths.csv_dir, "test_metrics.csv")
 
@@ -305,6 +309,8 @@ def main():
         master_csv = os.path.join(case_csv_dir, f"{case_name}_training_metrics.csv")
         build_case_training_metrics_csv(per_model_tests, master_csv)
 
+        if args.no_plots:
+            continue
         loss_overlay = plot_case_loss_overlay(per_model_metrics, os.path.join(summary_dir, "loss_overlay.png"))
         test_loss_comp = plot_case_final_metrics(per_model_tests, "test_loss", os.path.join(summary_dir, "test_loss_comparison.png"))
         publication_summary = plot_publication_summary(
