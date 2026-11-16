@@ -16,6 +16,17 @@ model:
   learning_rate: 0.001
   lr_patience: 10
   lr_factor: 0.5
+  data_loss: "mse"      # mse | l1  (the manuscript must state the one used)
+  weight_decay: 0.0
+
+# Ablation overrides, applied on top of the named model's preset. Use with
+# model.name "GridModel" (or any preset) to switch one component at a time:
+#   encoder: gcn | resgcn | mlp | mlp_global
+#   graph: dynamic | static
+#   temporal: none | lstm | gru
+#   physics: true | false
+#   input_mask: [0, 1, 6, 7, 10]   # feature indices the model may see
+ablation: {}
 
 # Physics-Informed Loss Weights (only used by PI models)
 physics_loss:

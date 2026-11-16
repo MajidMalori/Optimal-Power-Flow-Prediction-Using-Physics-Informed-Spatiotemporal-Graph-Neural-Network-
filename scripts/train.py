@@ -69,47 +69,34 @@ def load_config(config_path):
         return yaml.safe_load(f)
 
 
-def build_model(config):
-    model_cfg = config['model']
-    model_name = model_cfg['name']
-
+def build_model(config, num_nodes=None):
+    """Instantiate a named preset (or ``GridModel`` for ablations) from the
+    config. Every key under ``model`` and ``physics_loss`` is passed through,
+    so physics weights, data loss, task and voltage limits actually reach the
+    model (the old builder silently dropped the lambda weights)."""
+    from src.constants import SYSTEM_PHYSICS
+    model_cfg = dict(config['model'])
+    model_name = model_cfg.pop('name')
     if model_name not in MODEL_REGISTRY:
         raise ValueError(f"Model {model_name} not found. Options: {list(MODEL_REGISTRY.keys())}")
+    kwargs = {**model_cfg, **(config.get('physics_loss') or {})}
+    kwargs.update(config.get('ablation') or {})
+    case = config['data']['case_name']
+    lim = SYSTEM_PHYSICS.get(case, SYSTEM_PHYSICS['default'])
+    kwargs.setdefault('v_min', lim['v_min'])
+    kwargs.setdefault('v_max', lim['v_max'])
+    kwargs['task'] = config['data'].get('task', 'pf')
+    if num_nodes is not None:
+        kwargs['num_nodes'] = num_nodes
+    return MODEL_REGISTRY[model_name](**kwargs)
 
-    ModelClass = MODEL_REGISTRY[model_name]
 
-    kwargs = {
-        'in_channels': model_cfg['in_channels'],
-        'out_channels': model_cfg['out_channels'],
-        'learning_rate': model_cfg.get('learning_rate', 1e-3),
-        'lr_patience': model_cfg.get('lr_patience', 10),
-        'lr_factor': model_cfg.get('lr_factor', 0.5)
-    }
-
-    if 'gcn_hidden' in model_cfg: kwargs['gcn_hidden'] = model_cfg['gcn_hidden']
-    if 'lstm_hidden' in model_cfg: kwargs['lstm_hidden'] = model_cfg['lstm_hidden']
-    if 'gru_hidden' in model_cfg: kwargs['gru_hidden'] = model_cfg['gru_hidden']
-    if 'hidden_channels' in model_cfg: kwargs['hidden_channels'] = model_cfg['hidden_channels']
-
-    if model_name in SPATIAL_MODELS:
-        if 'hidden_channels' not in kwargs and 'gcn_hidden' in kwargs:
-            kwargs['hidden_channels'] = kwargs['gcn_hidden']
-
-    if 'num_layers' in model_cfg:
-        kwargs['num_layers'] = model_cfg['num_layers']
-        kwargs['num_gcn_layers'] = model_cfg['num_layers']
-        kwargs['num_res_blocks'] = model_cfg['num_layers']
-
-    # Filter kwargs to match the model's actual __init__ signature
-    sig = inspect.signature(ModelClass.__init__)
-    valid_params = [p for p in sig.parameters.keys() if p != 'self']
-    has_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
-
-    if not has_kwargs:
-        filtered_kwargs = {k: v for k, v in kwargs.items() if k in valid_params}
-        return ModelClass(**filtered_kwargs)
-
-    return ModelClass(**kwargs)
+def uses_sequences(model_name, config):
+    from src.models.base import is_temporal
+    overrides = dict(config.get('ablation') or {})
+    if model_name == 'GridModel':
+        overrides.setdefault('temporal', config['model'].get('temporal', 'none'))
+    return is_temporal(model_name, overrides)
 
 
 # ── Training ─────────────────────────────────────────────────────────────────
@@ -123,8 +110,8 @@ def train_single_model(model_name, case_name, config, group_name):
     trainer_cfg = run_config.get('trainer', {})
     logger_cfg = run_config.get('logger', {})
 
-    # Spatial models only support seq_len = 1
-    actual_seq_len = run_config['data']['seq_len'] if model_name in RECURRENT_MODELS else 1
+    # Models without a temporal layer see one timestep at a time
+    actual_seq_len = run_config['data']['seq_len'] if uses_sequences(model_name, run_config) else 1
 
     # 1. Data
     L.seed_everything(trainer_cfg.get('seed', 42), verbose=False)
@@ -137,7 +124,9 @@ def train_single_model(model_name, case_name, config, group_name):
     )
 
     # 2. Model
-    model = build_model(run_config)
+    dm.setup('fit')
+    num_nodes = int(dm.ybus_base.shape[0])
+    model = build_model(run_config, num_nodes=num_nodes)
 
     # 3. Outputs
     paths = RecorderPaths.for_run(PROJECT_ROOT, case_name, model_name)
@@ -150,7 +139,8 @@ def train_single_model(model_name, case_name, config, group_name):
         group=group_name,
         save_dir=logger_cfg.get('save_dir', 'wandb_logs'),
         config=run_config,
-        tags=[str(run_config['data'].get('task', 'pf')), model_name, case_name, group_name, "spatial" if model_name in SPATIAL_MODELS else "recurrent"],
+        tags=[str(run_config['data'].get('task', 'pf')), model_name, case_name, group_name,
+              "recurrent" if actual_seq_len > 1 else "spatial"],
         anonymous=False
     )
 

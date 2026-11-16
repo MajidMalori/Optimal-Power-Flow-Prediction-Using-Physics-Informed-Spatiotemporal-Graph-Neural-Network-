@@ -3,40 +3,32 @@
 from .data_module import PowerFlowDataModule
 
 
-SPATIAL_MODELS = {"StandardGCN", "DynamicGCN", "PIGCN"}
+SPATIAL_MODELS = {"StandardGCN", "DynamicGCN", "PIGCN", "MLP", "NodeMLP"}
 RECURRENT_MODELS = {"PIGCLSTM", "PIGCGRU", "PIResnetGCLSTM", "PIResnetGCGRU"}
 
 
 def get_model_registry():
-    # Lazy imports to keep `import src.models` lightweight.
-    from .gcn import StandardGCN
-    from .dynamic_gcn import DynamicGCN
-    from .pi_gcn import PIGCN
-    from .pi_gclstm import PIGCLSTM
-    from .pi_gcgru import PIGCGRU
-    from .pi_resnet_gclstm import PIResnetGCLSTM
-    from .pi_resnet_gcgru import PIResnetGCGRU
+    """Named presets of the single configurable ``GridModel`` (see base.py),
+    plus ``GridModel`` itself for ablation runs."""
+    from . import base
 
-    return {
-        "StandardGCN": StandardGCN,
-        "DynamicGCN": DynamicGCN,
-        "PIGCN": PIGCN,
-        "PIGCLSTM": PIGCLSTM,
-        "PIGCGRU": PIGCGRU,
-        "PIResnetGCLSTM": PIResnetGCLSTM,
-        "PIResnetGCGRU": PIResnetGCGRU,
-    }
+    registry = {name: getattr(base, name) for name in base.PRESETS}
+    registry["GridModel"] = base.GridModel
+    return registry
 
 
 _EXPORTS = {
-    "StandardGCN": (".gcn", "StandardGCN"),
-    "DynamicGCN": (".dynamic_gcn", "DynamicGCN"),
-    "PIGCN": (".pi_gcn", "PIGCN"),
-    "PIGCLSTM": (".pi_gclstm", "PIGCLSTM"),
-    "PIGCGRU": (".pi_gcgru", "PIGCGRU"),
-    "PIResnetGCLSTM": (".pi_resnet_gclstm", "PIResnetGCLSTM"),
-    "PIResnetGCGRU": (".pi_resnet_gcgru", "PIResnetGCGRU"),
+    "StandardGCN": (".base", "StandardGCN"),
+    "DynamicGCN": (".base", "DynamicGCN"),
+    "PIGCN": (".base", "PIGCN"),
+    "PIGCLSTM": (".base", "PIGCLSTM"),
+    "PIGCGRU": (".base", "PIGCGRU"),
+    "PIResnetGCLSTM": (".base", "PIResnetGCLSTM"),
+    "PIResnetGCGRU": (".base", "PIResnetGCGRU"),
     "PhysicsLoss": (".physics_loss", "PhysicsLoss"),
+    "GridModel": (".base", "GridModel"),
+    "MLP": (".base", "MLP"),
+    "NodeMLP": (".base", "NodeMLP"),
 }
 
 
@@ -63,4 +55,7 @@ __all__ = [
     "PIResnetGCLSTM",
     "PIResnetGCGRU",
     "PhysicsLoss",
+    "GridModel",
+    "MLP",
+    "NodeMLP",
 ]

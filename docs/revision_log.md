@@ -35,7 +35,11 @@ Reviewer 3 left only the checklist).
 | F13 | Stressed-rescue benchmark defaults to 10 states, `max_iter=4`; CSR values look like n = 12. | `scripts/benchmark_ws_stressed_rescue.py` | R1.6 | Pending: larger test sets, seeds, CIs. |
 | F14 | PF labels: conventional generators keep fixed setpoints while load swings 0.3-1.0, so the slack absorbs the mismatch and case118 angle spread reaches about 1.5 rad even at 0 % renewables (base case: 0.57 rad). | Regenerated PF data, 96 steps/fraction | R1.3 | Fixed: generators re-dispatched in proportion to net demand (`tasks.pf.redispatch`); case118 spread at 0 % is now 0.60 rad. |
 | F16 | PF labels at night-time light load hit over-voltage (> 1.10 p.u.) on case57 once generators follow load; ~25 % of steps were rejected. | case57 PF smoke run | R1.3 | Fixed: the PF labeller tries uniform voltage set-points (1.00, 0.98, 1.02, 0.96, 1.04 p.u.) before rejecting a step; all steps now valid. |
-| F17 | Two tests already failed before any change: `test_models.py::test_standard_gcn` (optimizer gets a parameter with no gradient) and `test_warmstart_e2e.py`. | Ran the suite on the untouched `main` with the new environment. | - | Pending (model refactor). |
+| F17 | Two tests already failed before any change: `test_models.py::test_standard_gcn` (optimizer gets a parameter with no gradient) and `test_warmstart_e2e.py`. | Ran the suite on the untouched `main` with the new environment. | - | `test_standard_gcn` fixed by the model refactor; `test_warmstart_e2e` pending (benchmark update). |
+| F18 | `StandardGCN` loaded its static graph from the hard-coded default `data/prep/case33/adjacency.pt` (train.py never passed `data_dir`). On case57 / case118 it therefore used the **33-bus graph**: message passing only touched buses 0-32. This is a likely cause of its near-total failure on the larger systems reported in the paper. | old `src/models/gcn.py`, `scripts/train.py` | R1.4, R1.10 | Fixed: the static graph comes from the case's own base Ybus. |
+| F19 | The physics weights in `training.yaml` (`physics_loss.lambda_*`) never reached the models: `build_model` did not pass them, so every run used the hard-coded defaults 0.1 / 0.01 / 0.01. | old `scripts/train.py::build_model` | R1.2, R1.4 | Fixed: all `model`, `physics_loss` and `ablation` keys are passed through. |
+| F20 | The voltage-limit loss always used 0.90 / 1.10 p.u., including case33 (limits 0.85 / 1.15). | old model classes never passed `v_min` / `v_max` | R1.2 | Fixed: limits come from `SYSTEM_PHYSICS` per case. |
+| F21 | The seven model files were near-copies with small, undocumented differences (e.g. StandardGCN / PIGCN built `num_layers - 1` GCN layers, the recurrent models `num_layers`). | `src/models/*.py` | R1.4, minor (architecture table) | Replaced by one `GridModel` with presets; every model uses `num_layers` layers. |
 | F15 | Renewable "penetration" changes both installed capacity and the *number* of renewable buses (`int(N * fraction)`). | `configure_renewables` | R1.6, R2.3 | To document in the paper (or decouple). |
 
 ## Measurements
@@ -69,6 +73,11 @@ Python 3.12.3, torch 2.10.0, torch-geometric 2.8.1, lightning 2.6.6, numpy 2.5.5
 pandapower 3.3.3 (`requirements-lock.txt`). Test suite: 192 passed, 2 failed (both failed before
 the changes, see F17).
 
+### Long runs
+
+Decided 2026-11-16: long runs go in the cloud workspace (4 cores, no GPU). Full PF + OPF data
+generation started 10:17 UTC.
+
 ## Code changes (branch `claude/project-thread-cue97p`)
 
 - `src/processing/cases.py`: one place to load networks, apply operating limits, ensure costs, and build the branch table.
@@ -83,3 +92,7 @@ the changes, see F17).
 - `scripts/train.py`: `--task`; checkpoints under `checkpoints/<task>/`.
 - `requirements-cpu.txt`, `requirements-gpu.txt`, `requirements-lock.txt`: Python 3.12 stack.
 - `tests/test_data_physics.py`: power balance checked on solved targets; new test that every label is within voltage limits.
+- `src/models/base.py`: one configurable `GridModel` (encoder gcn / resgcn / mlp / mlp_global, static or dynamic graph, temporal none / lstm / gru, physics on / off, task pf / opf, input mask, L1 or MSE). The 7 paper models are presets; `MLP` and `NodeMLP` baselines added. All B x T graphs of a batch are merged into one graph (no Python loops per sample).
+- `src/models/physics_loss.py`: OPF mode (power balance against predicted dispatch minus load).
+- `configs/training.yaml`: `data.task`, `model.data_loss`, `ablation:` overrides.
+- `tests/test_models.py`: every preset, ablation switches, OPF outputs, input mask, legacy argument names.

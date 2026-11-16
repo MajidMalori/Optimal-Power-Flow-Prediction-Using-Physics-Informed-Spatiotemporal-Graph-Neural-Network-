@@ -1,0 +1,301 @@
+"""
+One configurable spatio-temporal grid model.
+
+Every architecture in the paper is a point in the same design space, so the
+reviewers' ablation (R1.4, R2.4) is a matter of flipping switches on one class
+instead of comparing seven separately written models:
+
+=================  ========================================================
+switch             options
+=================  ========================================================
+``encoder``        ``gcn`` (stacked GCNConv), ``resgcn`` (residual GCN
+                   blocks), ``mlp`` (node-wise MLP, no message passing),
+                   ``mlp_global`` (whole-system MLP, Baker-2019-style)
+``graph``          ``dynamic`` (graph of the current topology) or ``static``
+                   (base topology for every sample)
+``temporal``       ``none``, ``lstm``, ``gru``
+``physics``        add the physics-informed penalties to the training loss
+``task``           ``pf`` (predict |V|, theta) or ``opf`` (|V|, theta, Pg, Qg)
+=================  ========================================================
+
+The seven named models in ``src/models/__init__.py`` are presets of this
+class. All of them log the same physics diagnostics, whether or not the
+penalties are part of their loss, so they can be compared on equal terms.
+
+Spatial message passing is batched: all B x T graphs of a batch are merged
+into one disjoint graph, instead of looping over samples and time steps.
+"""
+from __future__ import annotations
+
+import lightning as L
+import torch
+from torch import nn
+from torch_geometric.nn import GCNConv
+
+from src.models.layers import ResidualGCNBlock
+from src.models.physics_loss import PhysicsLoss
+
+# Target columns (see src.constants.TargetIndices)
+_T_PLOAD, _T_QLOAD, _T_PEXT, _T_QEXT, _T_PCONV, _T_QCONV, _T_PREN, _T_QREN, _T_VM, _T_VA = range(10)
+
+
+def edge_index_from_ybus(ybus: torch.Tensor) -> torch.Tensor:
+    off = torch.abs(ybus).clone()
+    off.fill_diagonal_(0)
+    return (off > 1e-6).nonzero().t().contiguous()
+
+
+def select_targets(targets: torch.Tensor, task: str, out_channels: int) -> torch.Tensor:
+    """Model targets from the 10-column target tensor.
+
+    pf : [|V| - 1, theta]
+    opf: [|V| - 1, theta, Pg, Qg] with Pg/Qg the total dispatched injection of
+         slack, conventional units and renewables at each bus (p.u.).
+    """
+    vm_va = targets[..., [_T_VM, _T_VA]]
+    if task == "pf" or out_channels == 2:
+        return vm_va
+    pg = targets[..., _T_PEXT] + targets[..., _T_PCONV] + targets[..., _T_PREN]
+    qg = targets[..., _T_QEXT] + targets[..., _T_QCONV] + targets[..., _T_QREN]
+    return torch.cat([vm_va, pg.unsqueeze(-1), qg.unsqueeze(-1)], dim=-1)
+
+
+class GridModel(L.LightningModule):
+    def __init__(
+        self,
+        in_channels: int = 11,
+        out_channels: int = 2,
+        hidden: int = 64,
+        num_layers: int = 3,
+        encoder: str = "gcn",
+        graph: str = "dynamic",
+        temporal: str = "none",
+        temporal_hidden: int | None = None,
+        physics: bool = False,
+        lambda_power_balance: float = 0.1,
+        lambda_voltage_limit: float = 0.01,
+        lambda_branch_capacity: float = 0.01,
+        data_loss: str = "mse",
+        task: str = "pf",
+        num_nodes: int | None = None,
+        input_mask: list[int] | None = None,
+        learning_rate: float = 1e-3,
+        lr_patience: int = 10,
+        lr_factor: float = 0.5,
+        weight_decay: float = 0.0,
+        v_min: float = 0.90,
+        v_max: float = 1.10,
+        **_ignored,
+    ):
+        super().__init__()
+        # Accept the parameter names of the original model classes / config.
+        for alias in ("hidden_channels", "gcn_hidden"):
+            if alias in _ignored:
+                hidden = _ignored.pop(alias)
+        for alias in ("lstm_hidden", "gru_hidden"):
+            if alias in _ignored and temporal_hidden is None:
+                temporal_hidden = _ignored.pop(alias)
+        for alias in ("num_gcn_layers", "num_res_blocks"):
+            if alias in _ignored:
+                num_layers = _ignored.pop(alias)
+        if task == "opf" and out_channels == 2:
+            out_channels = 4
+        self.save_hyperparameters()
+        hp = self.hparams
+        assert encoder in {"gcn", "resgcn", "mlp", "mlp_global"}, encoder
+        assert graph in {"dynamic", "static"}, graph
+        assert temporal in {"none", "lstm", "gru"}, temporal
+        assert data_loss in {"mse", "l1"}, data_loss
+
+        mask = torch.ones(in_channels)
+        if input_mask is not None:
+            mask = torch.zeros(in_channels)
+            mask[list(input_mask)] = 1.0
+        self.register_buffer("input_mask", mask)
+
+        if encoder == "gcn":
+            self.convs = nn.ModuleList([GCNConv(in_channels if i == 0 else hidden, hidden) for i in range(num_layers)])
+        elif encoder == "resgcn":
+            self.convs = nn.ModuleList([ResidualGCNBlock(in_channels if i == 0 else hidden, hidden)
+                                        for i in range(num_layers)])
+        elif encoder == "mlp":
+            layers, d = [], in_channels
+            for _ in range(num_layers):
+                layers += [nn.Linear(d, hidden), nn.ReLU()]
+                d = hidden
+            self.node_mlp = nn.Sequential(*layers)
+        else:  # mlp_global
+            if num_nodes is None:
+                raise ValueError("encoder='mlp_global' needs num_nodes")
+            width = hidden * 4
+            layers, d = [], in_channels * num_nodes
+            for _ in range(num_layers):
+                layers += [nn.Linear(d, width), nn.ReLU()]
+                d = width
+            layers += [nn.Linear(d, num_nodes * hidden), nn.ReLU()]
+            self.global_mlp = nn.Sequential(*layers)
+
+        th = temporal_hidden or hidden
+        if temporal == "lstm":
+            self.rnn = nn.LSTM(hidden, th, batch_first=True)
+        elif temporal == "gru":
+            self.rnn = nn.GRU(hidden, th, batch_first=True)
+        self.head = nn.Linear(th if temporal != "none" else hidden, out_channels)
+
+        self._physics: PhysicsLoss | None = None
+        self._static_edges: torch.Tensor | None = None
+
+    # ------------------------------------------------------------------ data
+    @staticmethod
+    def _as_sequence(batch):
+        """Return features [B, T, N, F] and edges as list[B][T] for both the
+        spatial (T = 1) and the temporal batch formats."""
+        x = batch["features"]
+        if x.dim() == 3:
+            return x.unsqueeze(1), [[e] for e in batch["edge_index"]]
+        return x, batch["edge_index_seq"]
+
+    def _merged_edges(self, edges, B, T, N, device):
+        if self.hparams.graph == "static":
+            # Before the first batch has set the base graph, fall back to the
+            # first sample's graph (only happens in direct forward calls).
+            base = (self._static_edges if self._static_edges is not None else edges[0][0]).to(device)
+            blocks = [base + (g * N) for g in range(B * T)]
+        else:
+            blocks = [edges[b][t].to(device) + ((b * T + t) * N) for b in range(B) for t in range(T)]
+        return torch.cat(blocks, dim=1)
+
+    # --------------------------------------------------------------- forward
+    def encode(self, x, edges):
+        B, T, N, F = x.shape
+        hp = self.hparams
+        x = x * self.input_mask
+        if hp.encoder in ("gcn", "resgcn"):
+            h = x.reshape(B * T * N, F)
+            ei = self._merged_edges(edges, B, T, N, x.device)
+            for conv in self.convs:
+                h = torch.relu(conv(h, ei)) if hp.encoder == "gcn" else conv(h, ei)
+            return h.reshape(B, T, N, -1)
+        if hp.encoder == "mlp":
+            return self.node_mlp(x)
+        return self.global_mlp(x.reshape(B * T, N * F)).reshape(B, T, N, -1)
+
+    def forward(self, x, edges=None):
+        if x.dim() == 3:
+            x = x.unsqueeze(1)
+            edges = [[e] for e in edges] if edges is not None else None
+        h = self.encode(x, edges)                        # [B, T, N, H]
+        B, T, N, H = h.shape
+        if self.hparams.temporal == "none":
+            z = h[:, -1]
+        else:
+            seq = h.permute(0, 2, 1, 3).reshape(B * N, T, H)
+            out, _ = self.rnn(seq)
+            z = out[:, -1].reshape(B, N, -1)
+        return self.head(z)                              # [B, N, out]
+
+    # ---------------------------------------------------------------- losses
+    def _ensure_graph_buffers(self, batch):
+        if self._physics is None:
+            self._physics = PhysicsLoss(
+                ybus=batch["ybus"].to(self.device),
+                branch_from=batch["branch_from"].to(self.device),
+                branch_to=batch["branch_to"].to(self.device),
+                branch_max_s_pu=batch["branch_max_s_pu"].to(self.device),
+                contingencies=batch.get("contingencies", torch.tensor([])).to(self.device),
+                v_min=self.hparams.v_min,
+                v_max=self.hparams.v_max,
+                lambda_power=self.hparams.lambda_power_balance,
+                lambda_voltage=self.hparams.lambda_voltage_limit,
+                lambda_branch=self.hparams.lambda_branch_capacity,
+            )
+        if self._static_edges is None:
+            self._static_edges = edge_index_from_ybus(batch["ybus"])
+
+    def _shared_step(self, batch, stage):
+        self._ensure_graph_buffers(batch)
+        x, edges = self._as_sequence(batch)
+        preds = self(x, edges)
+        full_targets = batch["targets"]
+        y = select_targets(full_targets, self.hparams.task, self.hparams.out_channels)
+        if self.hparams.data_loss == "l1":
+            data_loss = torch.nn.functional.l1_loss(preds, y)
+        else:
+            data_loss = torch.nn.functional.mse_loss(preds, y)
+
+        topo = batch["topology_ids"]
+        last_topo = topo[:, -1] if topo.dim() == 2 else topo
+        gen = (preds[..., 2], preds[..., 3]) if preds.shape[-1] >= 4 else (None, None)
+        phys = self._physics(preds[..., 0], preds[..., 1], full_targets, last_topo,
+                             p_gen_pred=gen[0], q_gen_pred=gen[1])
+        loss = data_loss + phys["physics_loss"] if self.hparams.physics else data_loss
+
+        bs = x.size(0)
+        self.log(f"{stage}_loss", loss, prog_bar=True, batch_size=bs)
+        self.log(f"{stage}_data_loss", data_loss, batch_size=bs)
+        self.log(f"{stage}_power_balance", phys["power_balance_loss"], batch_size=bs)
+        self.log(f"{stage}_voltage_limit", phys["voltage_limit_loss"], batch_size=bs)
+        self.log(f"{stage}_branch_capacity", phys["branch_capacity_loss"], batch_size=bs)
+        with torch.no_grad():
+            err = (preds - y).abs()
+            self.log(f"{stage}_mae_vm", err[..., 0].mean(), batch_size=bs)
+            self.log(f"{stage}_mae_va", err[..., 1].mean(), batch_size=bs)
+            if preds.shape[-1] >= 4:
+                self.log(f"{stage}_mae_pg", err[..., 2].mean(), batch_size=bs)
+                self.log(f"{stage}_mae_qg", err[..., 3].mean(), batch_size=bs)
+        return loss
+
+    def training_step(self, batch, _):
+        return self._shared_step(batch, "train")
+
+    def validation_step(self, batch, _):
+        return self._shared_step(batch, "val")
+
+    def test_step(self, batch, _):
+        return self._shared_step(batch, "test")
+
+    def configure_optimizers(self):
+        opt = torch.optim.Adam(self.parameters(), lr=self.hparams.learning_rate,
+                               weight_decay=self.hparams.weight_decay)
+        sched = torch.optim.lr_scheduler.ReduceLROnPlateau(opt, patience=self.hparams.lr_patience,
+                                                           factor=self.hparams.lr_factor)
+        return {"optimizer": opt, "lr_scheduler": {"scheduler": sched, "monitor": "val_loss"}}
+
+    # Back-compat helper used by evaluation scripts
+    def _get_physics_loss(self, batch):
+        self._ensure_graph_buffers(batch)
+        return self._physics
+
+
+# --------------------------------------------------------------------- presets
+PRESETS: dict[str, dict] = {
+    "StandardGCN":    dict(encoder="gcn",    graph="static",  temporal="none", physics=False),
+    "DynamicGCN":     dict(encoder="gcn",    graph="dynamic", temporal="none", physics=False),
+    "PIGCN":          dict(encoder="gcn",    graph="dynamic", temporal="none", physics=True),
+    "PIGCLSTM":       dict(encoder="gcn",    graph="dynamic", temporal="lstm", physics=True),
+    "PIGCGRU":        dict(encoder="gcn",    graph="dynamic", temporal="gru",  physics=True),
+    "PIResnetGCLSTM": dict(encoder="resgcn", graph="dynamic", temporal="lstm", physics=True),
+    "PIResnetGCGRU":  dict(encoder="resgcn", graph="dynamic", temporal="gru",  physics=True),
+    # Baselines requested by the reviewers (R1.8)
+    "MLP":            dict(encoder="mlp_global", graph="static", temporal="none", physics=False),
+    "NodeMLP":        dict(encoder="mlp",        graph="static", temporal="none", physics=False),
+}
+
+
+def make_preset_class(name: str, preset: dict):
+    def __init__(self, **kwargs):
+        merged = {**kwargs, **preset}
+        GridModel.__init__(self, **merged)
+    return type(name, (GridModel,), {"__init__": __init__, "PRESET": preset, "__module__": __name__,
+                                      "__doc__": f"{name} preset: {preset}"})
+
+
+# Module-level classes so checkpoints and pickling can find them by name.
+for _name, _preset in PRESETS.items():
+    globals()[_name] = make_preset_class(_name, _preset)
+
+
+def is_temporal(model_name: str, overrides: dict | None = None) -> bool:
+    cfg = dict(PRESETS.get(model_name, {}))
+    cfg.update(overrides or {})
+    return cfg.get("temporal", "none") != "none"

@@ -73,7 +73,8 @@ class PhysicsLoss(nn.Module):
         v_complex = vm_abs.to(self.ybus_base.dtype) * torch.exp(1j * va_pred.to(self.ybus_base.dtype))
         return v_complex
 
-    def power_balance_loss(self, v_complex: Tensor, targets: Tensor, topology_ids: Tensor) -> Tensor:
+    def power_balance_loss(self, v_complex: Tensor, targets: Tensor, topology_ids: Tensor,
+                           p_gen_pred: Tensor = None, q_gen_pred: Tensor = None) -> Tensor:
         """
         AC Power Flow Equation (Eq. 3.8) — Equality Constraint.
         Vectorized selection of correct Ybus per sample.
@@ -107,8 +108,14 @@ class PhysicsLoss(nn.Module):
         if targets.dim() == 2:
             targets = targets.reshape(batch_size, num_nodes, -1)
 
-        p_net_true = (targets[..., 2] + targets[..., 4] + targets[..., 6] - targets[..., 0])
-        q_net_true = (targets[..., 3] + targets[..., 5] + targets[..., 7] - targets[..., 1])
+        if p_gen_pred is not None and q_gen_pred is not None:
+            # OPF: dispatch is predicted, so the balance is between the injections
+            # implied by the predicted voltages and the predicted dispatch minus load.
+            p_net_true = p_gen_pred.float() - targets[..., 0]
+            q_net_true = q_gen_pred.float() - targets[..., 1]
+        else:
+            p_net_true = (targets[..., 2] + targets[..., 4] + targets[..., 6] - targets[..., 0])
+            q_net_true = (targets[..., 3] + targets[..., 5] + targets[..., 7] - targets[..., 1])
 
         loss_p = torch.mean((p_calc - p_net_true) ** 2)
         loss_q = torch.mean((q_calc - q_net_true) ** 2)
@@ -176,9 +183,12 @@ class PhysicsLoss(nn.Module):
         va_pred: Tensor,
         targets: Tensor,
         topology_ids: Tensor,
+        p_gen_pred: Tensor = None,
+        q_gen_pred: Tensor = None,
     ) -> dict:
         """
-        Compute all three physics constraint losses.
+        Compute all three physics constraint losses. For the OPF task pass the
+        predicted bus dispatch (``p_gen_pred``, ``q_gen_pred``, p.u.).
         """
         # Auto-reshape if flat (spatial models case)
         if vm_pred.dim() == 1:
@@ -191,7 +201,10 @@ class PhysicsLoss(nn.Module):
 
         v_complex = self._reconstruct_complex_voltage(vm_pred, va_pred)
 
-        loss_power = self.power_balance_loss(v_complex, targets, topology_ids)
+        if p_gen_pred is not None and p_gen_pred.dim() == 1:
+            p_gen_pred = p_gen_pred.reshape(batch_size, -1)
+            q_gen_pred = q_gen_pred.reshape(batch_size, -1)
+        loss_power = self.power_balance_loss(v_complex, targets, topology_ids, p_gen_pred, q_gen_pred)
         loss_voltage = self.voltage_limit_loss(vm_pred)
         loss_branch = self.branch_capacity_loss(v_complex, topology_ids)
 

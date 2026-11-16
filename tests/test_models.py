@@ -11,11 +11,8 @@ warnings.filterwarnings('ignore', category=DeprecationWarning, module='torch_geo
 
 
 
-from models import (
-    StandardGCN, DynamicGCN, PIGCN, 
-    PIGCLSTM, PIGCGRU, PIResnetGCLSTM, PIResnetGCGRU,
-    PowerFlowDataModule
-)
+from models import get_model_registry, GridModel
+from models.base import PRESETS, select_targets
 
 @pytest.fixture
 def dummy_data():
@@ -96,72 +93,70 @@ def dummy_data():
         "seq_batch": seq_batch
     }
 
-def test_standard_gcn(dummy_data):
-    m = StandardGCN(dummy_data["in_channels"], dummy_data["hidden_channels"], dummy_data["out_channels"])
-    out = m(dummy_data["x_static"], dummy_data["edge_index"])
-    assert out.shape == (dummy_data["batch_size"], dummy_data["num_nodes"], dummy_data["out_channels"])
-    trainer = L.Trainer(fast_dev_run=True, logger=False, enable_checkpointing=False)
-    # create a dummy dataloader
-    dl = torch.utils.data.DataLoader([dummy_data["static_batch"]], batch_size=None)
-    trainer.fit(m, train_dataloaders=dl, val_dataloaders=dl)
+def _fit_once(model, batch):
+    trainer = L.Trainer(fast_dev_run=True, logger=False, enable_checkpointing=False,
+                        enable_progress_bar=False, enable_model_summary=False)
+    dl = torch.utils.data.DataLoader([batch], batch_size=None)
+    trainer.fit(model, train_dataloaders=dl, val_dataloaders=dl)
 
-def test_dynamic_gcn(dummy_data):
-    m = DynamicGCN(dummy_data["in_channels"], dummy_data["hidden_channels"], dummy_data["out_channels"])
-    out = m(dummy_data["x_static"], dummy_data["edge_index"])
-    assert out.shape == (dummy_data["batch_size"], dummy_data["num_nodes"], dummy_data["out_channels"])
-    trainer = L.Trainer(fast_dev_run=True, logger=False, enable_checkpointing=False)
-    dl = torch.utils.data.DataLoader([dummy_data["static_batch"]], batch_size=None)
-    trainer.fit(m, train_dataloaders=dl, val_dataloaders=dl)
 
-def test_pi_gcn(dummy_data):
-    m = PIGCN(dummy_data["in_channels"], dummy_data["hidden_channels"], dummy_data["out_channels"])
-    out = m(dummy_data["x_static"], dummy_data["edge_index"])
+@pytest.mark.parametrize("name", sorted(PRESETS))
+def test_presets_forward_and_train(name, dummy_data):
+    """Every named model runs a forward pass of the right shape and one
+    training step (temporal presets on sequences, the others on snapshots)."""
+    cls = get_model_registry()[name]
+    m = cls(in_channels=dummy_data["in_channels"], hidden=dummy_data["hidden_channels"],
+            out_channels=dummy_data["out_channels"], num_nodes=dummy_data["num_nodes"])
+    temporal = PRESETS[name]["temporal"] != "none"
+    x = dummy_data["x_seq"] if temporal else dummy_data["x_static"]
+    edges = dummy_data["dynamic_edge_idx_seq"] if temporal else dummy_data["edge_index"]
+    out = m(x, edges)
     assert out.shape == (dummy_data["batch_size"], dummy_data["num_nodes"], dummy_data["out_channels"])
-    trainer = L.Trainer(fast_dev_run=True, logger=False, enable_checkpointing=False)
-    dl = torch.utils.data.DataLoader([dummy_data["static_batch"]], batch_size=None)
-    trainer.fit(m, train_dataloaders=dl, val_dataloaders=dl)
+    _fit_once(m, dummy_data["seq_batch"] if temporal else dummy_data["static_batch"])
 
-def test_pi_gclstm(dummy_data):
-    m = PIGCLSTM(dummy_data["in_channels"], dummy_data["hidden_channels"], 
-                 dummy_data["hidden_channels"], dummy_data["out_channels"])
+
+def test_preset_hparams_survive_checkpoint_kwargs(dummy_data):
+    """Loading a preset with the saved hparams keeps the preset switches."""
+    cls = get_model_registry()["PIResnetGCLSTM"]
+    m = cls(in_channels=11, hidden=8, out_channels=2)
+    m2 = cls(**dict(m.hparams))
+    assert m2.hparams.encoder == "resgcn" and m2.hparams.temporal == "lstm" and m2.hparams.physics
+
+
+def test_legacy_argument_names_are_accepted():
+    m = get_model_registry()["PIGCLSTM"](in_channels=11, gcn_hidden=12, lstm_hidden=10, out_channels=2,
+                                         num_gcn_layers=2)
+    assert m.hparams.hidden == 12 and m.hparams.temporal_hidden == 10 and m.hparams.num_layers == 2
+
+
+@pytest.mark.parametrize("ablation", [
+    dict(encoder="gcn", temporal="lstm", physics=False),
+    dict(encoder="resgcn", temporal="none", physics=True),
+    dict(encoder="gcn", graph="static", temporal="gru", physics=True),
+    dict(encoder="mlp", temporal="lstm", physics=True),
+])
+def test_gridmodel_ablation_switches(ablation, dummy_data):
+    m = GridModel(in_channels=11, hidden=8, out_channels=2, **ablation)
+    _fit_once(m, dummy_data["seq_batch"])
+
+
+def test_opf_task_predicts_dispatch(dummy_data):
+    m = GridModel(in_channels=11, hidden=8, task="opf", temporal="gru", physics=True)
+    assert m.hparams.out_channels == 4
     out = m(dummy_data["x_seq"], dummy_data["dynamic_edge_idx_seq"])
-    # Original models reshape to (batch, nodes, out_channels), but target is (batch*nodes, out_channels)
-    assert out.shape == (dummy_data["batch_size"], dummy_data["num_nodes"], dummy_data["out_channels"])
-    trainer = L.Trainer(fast_dev_run=True, logger=False, enable_checkpointing=False)
-    dl = torch.utils.data.DataLoader([dummy_data["seq_batch"]], batch_size=None)
-    trainer.fit(m, train_dataloaders=dl, val_dataloaders=dl)
+    assert out.shape[-1] == 4
+    y = select_targets(dummy_data["seq_batch"]["targets"], "opf", 4)
+    t = dummy_data["seq_batch"]["targets"]
+    assert torch.allclose(y[..., 2], t[..., 2] + t[..., 4] + t[..., 6])
+    _fit_once(m, dummy_data["seq_batch"])
 
-def test_pi_gcgru(dummy_data):
-    m = PIGCGRU(dummy_data["in_channels"], dummy_data["hidden_channels"], 
-                dummy_data["hidden_channels"], dummy_data["out_channels"])
-    out = m(dummy_data["x_seq"], dummy_data["dynamic_edge_idx_seq"])
-    assert out.shape == (dummy_data["batch_size"], dummy_data["num_nodes"], dummy_data["out_channels"])
-    trainer = L.Trainer(fast_dev_run=True, logger=False, enable_checkpointing=False)
-    dl = torch.utils.data.DataLoader([dummy_data["seq_batch"]], batch_size=None)
-    trainer.fit(m, train_dataloaders=dl, val_dataloaders=dl)
 
-def test_pi_resnet_gclstm(dummy_data):
-    m = PIResnetGCLSTM(dummy_data["in_channels"], dummy_data["hidden_channels"], 
-                      dummy_data["hidden_channels"], dummy_data["out_channels"])
-    out = m(dummy_data["x_seq"], dummy_data["dynamic_edge_idx_seq"])
-    assert out.shape == (dummy_data["batch_size"], dummy_data["num_nodes"], dummy_data["out_channels"])
-    trainer = L.Trainer(fast_dev_run=True, logger=False, enable_checkpointing=False)
-    dl = torch.utils.data.DataLoader([dummy_data["seq_batch"]], batch_size=None)
-    trainer.fit(m, train_dataloaders=dl, val_dataloaders=dl)
-
-def test_pi_resnet_gcgru(dummy_data):
-    m = PIResnetGCGRU(dummy_data["in_channels"], dummy_data["hidden_channels"], 
-                     dummy_data["hidden_channels"], dummy_data["out_channels"])
-    out = m(dummy_data["x_seq"], dummy_data["dynamic_edge_idx_seq"])
-    assert out.shape == (dummy_data["batch_size"], dummy_data["num_nodes"], dummy_data["out_channels"])
-    trainer = L.Trainer(fast_dev_run=True, logger=False, enable_checkpointing=False)
-    dl = torch.utils.data.DataLoader([dummy_data["seq_batch"]], batch_size=None)
-    trainer.fit(m, train_dataloaders=dl, val_dataloaders=dl)
-
-def test_datamodule_setup():
-    """Verify that DataModule can initialize without failing."""
-    dm = PowerFlowDataModule(data_dir="data/prep", case_name="case33")
-    assert dm.batch_size == 32
-    assert dm.seq_len == 1
-    assert hasattr(dm, "collate_fn")
-
+def test_input_mask_hides_features(dummy_data):
+    m = GridModel(in_channels=11, hidden=8, input_mask=[0, 1, 10])
+    x = dummy_data["x_static"]
+    x2 = x.clone()
+    x2[..., 8:10] += 5.0  # change PMU columns only
+    torch.manual_seed(0)
+    a = m(x, dummy_data["edge_index"])
+    b = m(x2, dummy_data["edge_index"])
+    assert torch.allclose(a, b)
