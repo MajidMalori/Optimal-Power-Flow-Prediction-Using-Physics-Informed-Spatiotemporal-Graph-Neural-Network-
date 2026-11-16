@@ -22,7 +22,7 @@ Reviewer 3 left only the checklist).
 | F1 | Labels come from `pp.runpp` (AC power flow + curtailment heuristics), not an OPF; Eq. (6) is never solved. | `scripts/generate_data.py` (old) calls only `runpp`. | R1.1, R1.2, R2.1 | Addressed by the `opf` task. |
 | F2 | Stored labels violate voltage limits: case33 down to 0.66 p.u.; case57 0.58-1.32 p.u.; case118 angles up to 3.1 rad. | Regenerated 240 steps/fraction with the old code. case57: 153-240 of 240 samples per fraction violate limits. | R1.3 | Fixed (F3, F4, strict validation). |
 | F3 | `validate_power_flow_outputs` only *flags* voltage-limit violations and keeps the sample. | `src/processing/validation.py` | R1.3 | Fixed: rejected in strict mode. |
-| F4 | pandapower's built-in `case57` is wrong: plain PF gives 0.72 p.u. at bus 31 (MATPOWER: 0.936) and `runopp` does not converge. Same in pandapower 2.14 and 3.5. | Compared with PYPOWER `runpf(case57)`. | R1.3 | Fixed: network rebuilt from MATPOWER data (`scripts/tools/build_case57.py`): PF min 0.9359 p.u., OPF cost 41,770 (MATPOWER 41,737.8). |
+| F4 | pandapower's built-in `case57` is wrong: plain PF gives 0.72 p.u. at bus 31 (MATPOWER: 0.936) and `runopp` does not converge. Same in pandapower 2.14 and 3.5. | Compared with PYPOWER `runpf(case57)`. | R1.3 | Fixed: network rebuilt from MATPOWER data (`scripts/tools/build_matpower_cases.py`): PF matches PYPOWER to 2e-13 p.u., OPF cost 41,770 (MATPOWER 41,737.8). Root cause is a pandapower converter bug, reported upstream as issue #3185 (fix in PR #3186, not merged). |
 | F5 | Sensor noise used `abs(N(0, s))`, i.e. always positive bias, while the README says zero-mean. | old `generate_data.py` | R1.3 | Fixed: zero-mean; multiplicative on P/Q and abs V, additive on angle. |
 | F6 | Inputs include noisy abs V / angle at 30 % of buses (PMU) and the solved slack injection. Closer to state estimation than OPF prediction. | feature builder | R1.3, R1.4 | Now per-task flags (`include_pmu`, `include_slack`, `include_dispatch`); OPF defaults to off. Ablation planned. |
 | F7 | Topology ids were numbered per fraction but Ybus matrices were concatenated across fractions in preprocessing, so ids from fraction 0.2 onward pointed at the wrong Ybus in the physics loss. | `scripts/preprocess_data.py` (old) | R1.4 | Fixed: one topology registry per case, shared by all fractions. |
@@ -41,6 +41,7 @@ Reviewer 3 left only the checklist).
 | F20 | The voltage-limit loss always used 0.90 / 1.10 p.u., including case33 (limits 0.85 / 1.15). | old model classes never passed `v_min` / `v_max` | R1.2 | Fixed: limits come from `SYSTEM_PHYSICS` per case. |
 | F21 | The seven model files were near-copies with small, undocumented differences (e.g. StandardGCN / PIGCN built `num_layers - 1` GCN layers, the recurrent models `num_layers`). | `src/models/*.py` | R1.4, minor (architecture table) | Replaced by one `GridModel` with presets; every model uses `num_layers` layers. |
 | F22 | pandapower's `runopp` ignores any starting point unless `init="pf"` (PIPS resets x0 to the bound midpoint). Using the exact optimum as a warm start (injected via `src/benchmarks/opf_warmstart.py`) helps on case57 (12 vs 16 iterations, flat) but hurts on case118 (33 vs 18; noisy prediction 51). Likely cause: interior-point methods need an interior x0 and duals are not warm-started. | `src/benchmarks/opf_warmstart.py`, one-sample test per case | R1.5, R1.6 | Open: try pushing the point into the interior, or a solver with proper warm start (e.g. Ipopt). Affects the OPF paper's speed-up claim. |
+| F23 | The same converter bug (#3185) affects pandapower's built-in `case118`: max voltage error vs PYPOWER `runpf(case118)` is 0.014 p.u. | Compared `pn.case118()` with PYPOWER. | R1.3 | Fixed before the full data run: case118 also rebuilt from MATPOWER data; PF matches to 1e-10 p.u., OPF cost 129,693 (MATPOWER 129,660.7). 4 tap-free transformers become lines (same impedance). All scripts now load networks through `src/processing/cases.py`. |
 | F15 | Renewable "penetration" changes both installed capacity and the *number* of renewable buses (`int(N * fraction)`). | `configure_renewables` | R1.6, R2.3 | To document in the paper (or decouple). |
 
 ## Measurements
@@ -82,7 +83,7 @@ generation started 10:17 UTC.
 ## Code changes (branch `claude/project-thread-cue97p`)
 
 - `src/processing/cases.py`: one place to load networks, apply operating limits, ensure costs, and build the branch table.
-- `src/processing/networks/case57_matpower.json` + `scripts/tools/build_case57.py`: corrected IEEE 57-bus.
+- `src/processing/networks/case57_matpower.json`, `case118_matpower.json` + `scripts/tools/build_matpower_cases.py`: IEEE 57- and 118-bus from MATPOWER data (F4, F23).
 - `src/processing/scenarios.py`: scenario generation (loads, available renewables, switching), cached in `data/scenarios/`.
 - `src/processing/labelers.py`: `PowerFlowLabeler` (original heuristics, strict limits) and `OPFLabeler` (`runopp`, dispatchable renewables).
 - `src/processing/features.py`: task-specific inputs, zero-mean noise, Ybus per topology.

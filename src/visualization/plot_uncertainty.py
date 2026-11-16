@@ -34,10 +34,6 @@ def load_network_topology(case_name: str) -> Tuple[pp.pandapowerNet, nx.Graph, D
     
     if case_name == "case33":
         net = pn.case33bw()
-    elif case_name == "case57":
-        net = pn.case57()
-    elif case_name == "case118":
-        net = pn.case118()
     else:
         # Fallback to loading via project utility if available, or error
         try:

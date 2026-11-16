@@ -10,12 +10,11 @@ from src.constants import TargetIndices
 
 
 def load_network(case_name: str) -> pp.pandapowerNet:
-    with warnings.catch_warnings():
-        warnings.filterwarnings('ignore', message='.*dtypes could not be corrected.*')
-        if case_name == "case33": return pn.case33bw()
-        if case_name == "case57": return pn.case57()
-        if case_name == "case118": return pn.case118()
-    raise ValueError(f"Unknown test case: {case_name}")
+    """Same networks and operating limits as the data pipeline
+    (``src.processing.cases``). pandapower's built-in case57 / case118 are not
+    used because of a converter bug (pandapower issue #3185)."""
+    from src.processing.cases import load_network as _load
+    return _load(case_name)
 
 def configure_renewables(net: pp.pandapowerNet, renewable_fraction_for_run: float, _config: dict = None) -> pp.pandapowerNet:
     num_buses = len(net.bus)

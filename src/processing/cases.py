@@ -6,9 +6,11 @@ are defined once here:
 
 * ``case33``  - Baran & Wu 33-bus radial feeder (pandapower ``case33bw``)
 * ``case57``  - IEEE 57-bus, built from the original MATPOWER data
-                (see ``scripts/tools/build_case57.py`` for why the pandapower
-                built-in version is not used)
-* ``case118`` - IEEE 118-bus (pandapower ``case118``)
+* ``case118`` - IEEE 118-bus, built from the original MATPOWER data
+
+pandapower's built-in case57 / case118 carry a converter bug (transformer taps on
+the wrong winding, pandapower issue #3185); see
+``scripts/tools/build_matpower_cases.py``.
 
 The voltage limits in ``SYSTEM_PHYSICS`` are written into ``net.bus`` so that
 the OPF constraints, the label validation and the physics-informed loss all use
@@ -37,7 +39,7 @@ def _load_raw(case_name: str) -> pp.pandapowerNet:
         if case_name == "case57":
             return pp.from_json(os.path.join(NETWORK_DIR, "case57_matpower.json"))
         if case_name == "case118":
-            return pn.case118()
+            return pp.from_json(os.path.join(NETWORK_DIR, "case118_matpower.json"))
     raise ValueError(f"Unknown test case: {case_name}. Supported: {SUPPORTED_CASES}")
 
 
