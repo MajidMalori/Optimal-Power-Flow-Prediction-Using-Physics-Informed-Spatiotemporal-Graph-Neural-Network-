@@ -22,6 +22,14 @@ switch             options
                    (each line weighted by its series admittance |y_ij|,
                    scaled to mean 1, so electrically strong lines carry more
                    of the message, as they carry more of the power)
+``encoder``        also ``transformer``: attention message passing with each
+                   branch's series conductance and susceptance as edge
+                   features (``GraphTransformerBlock``)
+``node_embedding`` size of a learned vector per bus appended to its inputs
+                   (0 = off). Gives the graph model what a whole-grid MLP has
+                   implicitly: knowing *which* bus it is predicting for.
+``jk``             "jumping knowledge": the output head sees the inputs and
+                   every layer's output, not only the last layer
 ``target_norm``    ``none`` or ``per_bus``: the head predicts each output as a
                    deviation from that bus's training mean, in units of that
                    bus's training std. The data loss is computed in these
@@ -47,7 +55,7 @@ import torch
 from torch import nn
 from torch_geometric.nn import GCNConv
 
-from src.models.layers import ResidualGCNBlock
+from src.models.layers import GraphTransformerBlock, ResidualGCNBlock
 from src.models.physics_loss import PhysicsLoss
 
 # Target columns (see src.constants.TargetIndices)
@@ -89,6 +97,9 @@ class GridModel(L.LightningModule):
         global_context: bool = False,
         edge_weights: str = "none",
         target_norm: str = "none",
+        node_embedding: int = 0,
+        jk: bool = False,
+        heads: int = 4,
         physics: bool = False,
         lambda_power_balance: float = 0.1,
         lambda_voltage_limit: float = 0.01,
@@ -122,7 +133,7 @@ class GridModel(L.LightningModule):
             out_channels = 4
         self.save_hyperparameters()
         hp = self.hparams
-        assert encoder in {"gcn", "resgcn", "mlp", "mlp_global"}, encoder
+        assert encoder in {"gcn", "resgcn", "transformer", "mlp", "mlp_global"}, encoder
         assert graph in {"dynamic", "static"}, graph
         assert temporal in {"none", "lstm", "gru"}, temporal
         assert data_loss in {"mse", "l1"}, data_loss
@@ -141,10 +152,21 @@ class GridModel(L.LightningModule):
             # |y_ij| per bus pair, filled from the data's Ybus stack on the first
             # batch and saved with the checkpoint.
             self.register_buffer("edge_w", torch.zeros(num_nodes, num_nodes))
+        if encoder == "transformer":
+            if num_nodes is None:
+                raise ValueError("encoder='transformer' needs num_nodes")
+            # (g_ij, b_ij) of the branch between buses i and j, filled like edge_w.
+            self.register_buffer("edge_gb", torch.zeros(num_nodes, num_nodes, 2))
+        if node_embedding:
+            if num_nodes is None:
+                raise ValueError("node_embedding needs num_nodes")
+            self.bus_embedding = nn.Embedding(num_nodes, node_embedding)
+        in_raw = in_channels
+        in_channels = in_channels + int(node_embedding)
 
-        mask = torch.ones(in_channels)
+        mask = torch.ones(in_raw)
         if input_mask is not None:
-            mask = torch.zeros(in_channels)
+            mask = torch.zeros(in_raw)
             mask[list(input_mask)] = 1.0
         self.register_buffer("input_mask", mask)
 
@@ -152,6 +174,9 @@ class GridModel(L.LightningModule):
             self.convs = nn.ModuleList([GCNConv(in_channels if i == 0 else hidden, hidden) for i in range(num_layers)])
         elif encoder == "resgcn":
             self.convs = nn.ModuleList([ResidualGCNBlock(in_channels if i == 0 else hidden, hidden)
+                                        for i in range(num_layers)])
+        elif encoder == "transformer":
+            self.convs = nn.ModuleList([GraphTransformerBlock(in_channels if i == 0 else hidden, hidden, heads=heads)
                                         for i in range(num_layers)])
         elif encoder == "mlp":
             layers, d = [], in_channels
@@ -170,7 +195,9 @@ class GridModel(L.LightningModule):
             layers += [nn.Linear(d, num_nodes * hidden), nn.ReLU()]
             self.global_mlp = nn.Sequential(*layers)
 
-        if global_context and encoder in ("gcn", "resgcn"):
+        if jk and encoder in ("gcn", "resgcn", "transformer"):
+            self.jk_proj = nn.Sequential(nn.Linear(in_channels + hidden * num_layers, hidden), nn.ReLU())
+        if global_context and encoder in ("gcn", "resgcn", "transformer"):
             self.global_mlps = nn.ModuleList([nn.Sequential(nn.Linear(hidden, hidden), nn.ReLU(),
                                                             nn.Linear(hidden, hidden))
                                               for _ in range(num_layers)])
@@ -210,21 +237,51 @@ class GridModel(L.LightningModule):
         B, T, N, F = x.shape
         hp = self.hparams
         x = x * self.input_mask
-        if hp.encoder in ("gcn", "resgcn"):
+        if hasattr(self, "bus_embedding"):
+            emb = self.bus_embedding.weight.to(x.dtype)               # [N, D]
+            x = torch.cat([x, emb.expand(B, T, N, -1)], dim=-1)
+            F = x.shape[-1]
+        if hp.encoder in ("gcn", "resgcn", "transformer"):
             h = x.reshape(B * T * N, F)
             ei = self._merged_edges(edges, B, T, N, x.device)
-            ew = self._edge_weight(ei, N)
+            ew = self._edge_attr(ei, N) if hp.encoder == "transformer" else self._edge_weight(ei, N)
             use_global = bool(hp.get("global_context", False)) and hasattr(self, "global_mlps")
+            outs = [h]
             for i, conv in enumerate(self.convs):
                 h = torch.relu(conv(h, ei, ew)) if hp.encoder == "gcn" else conv(h, ei, ew)
                 if use_global:
                     g = h.reshape(B * T, N, -1)
                     g = g + self.global_mlps[i](g.mean(dim=1, keepdim=True))
                     h = g.reshape(B * T * N, -1)
+                outs.append(h)
+            if hasattr(self, "jk_proj"):
+                h = self.jk_proj(torch.cat(outs, dim=-1))
             return h.reshape(B, T, N, -1)
         if hp.encoder == "mlp":
             return self.node_mlp(x)
         return self.global_mlp(x.reshape(B * T, N * F)).reshape(B, T, N, -1)
+
+    def _edge_attr(self, ei, N):
+        if not bool(self.edge_gb.any()):
+            # Before the first training batch (direct forward calls only): no
+            # line data yet, so every edge gets the same neutral feature.
+            return torch.tensor([0.0, 1.0], device=ei.device).expand(ei.shape[1], 2)
+        return self.edge_gb[ei[0] % N, ei[1] % N]
+
+    @staticmethod
+    def branch_features(ybus_stack: torch.Tensor) -> torch.Tensor:
+        """(g_ij, b_ij) of the series admittance -Y_ij between buses i and j,
+        from the first topology in which the pair is connected, divided by the
+        mean |y| over connected pairs. [N, N, 2]"""
+        y = ybus_stack if ybus_stack.dim() == 3 else ybus_stack.unsqueeze(0)
+        on = torch.abs(y) > 1e-6
+        first = on.float().argmax(0)                                     # [N, N]
+        ys = -torch.gather(y, 0, first.unsqueeze(0)).squeeze(0)
+        ys = torch.where(on.any(0), ys, torch.zeros_like(ys))
+        ys.fill_diagonal_(0)
+        mag = torch.abs(ys)
+        scale = mag[mag > 1e-6].mean() if bool((mag > 1e-6).any()) else torch.tensor(1.0)
+        return torch.stack([ys.real, ys.imag], dim=-1).float() / scale.float()
 
     def _edge_weight(self, ei, N):
         if self.hparams.get("edge_weights", "none") != "admittance":
@@ -307,6 +364,8 @@ class GridModel(L.LightningModule):
             )
         if self._static_edges is None:
             self._static_edges = edge_index_from_ybus(batch["ybus"])
+        if hasattr(self, "edge_gb") and not bool(self.edge_gb.any()):
+            self.edge_gb.copy_(self.branch_features(self._physics.ybus_stack).to(self.edge_gb.device))
         if hasattr(self, "edge_w") and not bool(self.edge_w.any()):
             self.edge_w.copy_(self.admittance_weights(self._physics.ybus_stack).to(self.edge_w.device))
 
@@ -387,6 +446,10 @@ PRESETS: dict[str, dict] = {
     # Baselines requested by the reviewers (R1.8)
     "MLP":            dict(encoder="mlp_global", graph="static", temporal="none", physics=False),
     "NodeMLP":        dict(encoder="mlp",        graph="static", temporal="none", physics=False),
+    # Attention encoder with line parameters as edge features (revision)
+    "GT":             dict(encoder="transformer", graph="dynamic", temporal="none", physics=False),
+    "PIGT":           dict(encoder="transformer", graph="dynamic", temporal="none", physics=True),
+    "PIGTLSTM":       dict(encoder="transformer", graph="dynamic", temporal="lstm", physics=True),
     # Whole-grid MLP trained with the same physics loss, to separate the effect
     # of the physics term from that of the graph encoder.
     "PIMLP":          dict(encoder="mlp_global", graph="static", temporal="none", physics=True),

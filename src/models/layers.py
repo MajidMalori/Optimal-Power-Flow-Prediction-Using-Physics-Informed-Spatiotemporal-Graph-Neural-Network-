@@ -48,3 +48,31 @@ def normalize_adjacency(adj: torch.Tensor) -> torch.Tensor:
     adj_norm = adj_hat * d_inv_sqrt.unsqueeze(2) * d_inv_sqrt.unsqueeze(1)
 
     return adj_norm.squeeze(0) if was_unbatched else adj_norm
+
+
+class GraphTransformerBlock(nn.Module):
+    """Attention message passing with line parameters as edge features.
+
+    Each bus attends to its neighbours; the attention score and the message
+    both see the edge feature (series conductance g_ij and susceptance b_ij of
+    the connecting branch), so the layer can learn that power flows according
+    to impedance rather than averaging neighbours equally as GCN does. A
+    residual connection, layer norm and a small feed-forward network follow,
+    as in a standard transformer block.
+    """
+
+    def __init__(self, in_channels, out_channels, heads=4, edge_dim=2):
+        super().__init__()
+        from torch_geometric.nn import TransformerConv
+        assert out_channels % heads == 0, "hidden size must be divisible by the number of heads"
+        self.conv = TransformerConv(in_channels, out_channels // heads, heads=heads, edge_dim=edge_dim,
+                                    root_weight=True)
+        self.shortcut = nn.Linear(in_channels, out_channels) if in_channels != out_channels else nn.Identity()
+        self.norm1 = nn.LayerNorm(out_channels)
+        self.ffn = nn.Sequential(nn.Linear(out_channels, 2 * out_channels), nn.ReLU(),
+                                 nn.Linear(2 * out_channels, out_channels))
+        self.norm2 = nn.LayerNorm(out_channels)
+
+    def forward(self, x, edge_index, edge_attr=None):
+        h = self.norm1(self.shortcut(x) + self.conv(x, edge_index, edge_attr))
+        return self.norm2(h + self.ffn(h))
