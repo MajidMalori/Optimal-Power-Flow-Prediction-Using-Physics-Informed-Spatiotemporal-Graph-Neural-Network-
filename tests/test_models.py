@@ -206,3 +206,22 @@ def test_admittance_edge_weights():
         with torch.no_grad():
             outs.append(m(x, [ei]))
     assert not torch.allclose(outs[0], outs[1])
+
+
+def test_per_bus_target_norm():
+    """Untrained, the per-bus model predicts the training mean of each bus; its
+    data loss weighs |V| and angle errors by each bus's spread."""
+    import torch
+    from src.models.base import GridModel
+
+    N = 4
+    ei = torch.tensor([[0, 1, 2], [1, 2, 3]])
+    m = GridModel(in_channels=3, hidden=8, num_layers=1, target_norm="per_bus", num_nodes=N)
+    torch.nn.init.zeros_(m.head.weight)
+    torch.nn.init.zeros_(m.head.bias)
+    y = torch.randn(50, N, 2) * torch.tensor([0.005, 0.2]) + torch.tensor([0.02, -0.1])
+    y[:, 0, 1] = 0.0                                   # slack angle never changes
+    m.set_target_stats(y)
+    out = m(torch.randn(1, N, 3), [ei])
+    assert torch.allclose(out[0], y.mean(0), atol=1e-6)
+    assert bool(m.target_stats_ready) and float(m.target_std[0, 1]) > 0

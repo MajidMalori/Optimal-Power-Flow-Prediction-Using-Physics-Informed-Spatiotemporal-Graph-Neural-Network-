@@ -22,6 +22,13 @@ switch             options
                    (each line weighted by its series admittance |y_ij|,
                    scaled to mean 1, so electrically strong lines carry more
                    of the message, as they carry more of the power)
+``target_norm``    ``none`` or ``per_bus``: the head predicts each output as a
+                   deviation from that bus's training mean, in units of that
+                   bus's training std. The data loss is computed in these
+                   units, so |V| (std ~0.005 p.u.) is not drowned by the angle
+                   (~0.15 rad) and the dispatch (~0.5 p.u.) in the MSE. The
+                   model still returns physical values, so the physics loss
+                   and all metrics are unchanged.
 ``physics``        add the physics-informed penalties to the training loss
 ``task``           ``pf`` (predict |V|, theta) or ``opf`` (|V|, theta, Pg, Qg)
 =================  ========================================================
@@ -81,6 +88,7 @@ class GridModel(L.LightningModule):
         temporal_hidden: int | None = None,
         global_context: bool = False,
         edge_weights: str = "none",
+        target_norm: str = "none",
         physics: bool = False,
         lambda_power_balance: float = 0.1,
         lambda_voltage_limit: float = 0.01,
@@ -119,6 +127,14 @@ class GridModel(L.LightningModule):
         assert temporal in {"none", "lstm", "gru"}, temporal
         assert data_loss in {"mse", "l1"}, data_loss
         assert edge_weights in {"none", "admittance"}, edge_weights
+        assert target_norm in {"none", "per_bus"}, target_norm
+        if target_norm == "per_bus":
+            if num_nodes is None:
+                raise ValueError("target_norm='per_bus' needs num_nodes")
+            # Filled from the training data at the start of fit, saved with the checkpoint.
+            self.register_buffer("target_mean", torch.zeros(num_nodes, out_channels))
+            self.register_buffer("target_std", torch.ones(num_nodes, out_channels))
+            self.register_buffer("target_stats_ready", torch.zeros((), dtype=torch.bool))
         if edge_weights == "admittance":
             if num_nodes is None:
                 raise ValueError("edge_weights='admittance' needs num_nodes")
@@ -241,7 +257,36 @@ class GridModel(L.LightningModule):
             seq = h.permute(0, 2, 1, 3).reshape(B * N, T, H)
             out, _ = self.rnn(seq)
             z = out[:, -1].reshape(B, N, -1)
-        return self.head(z)                              # [B, N, out]
+        out = self.head(z)                               # [B, N, out]
+        if self._per_bus():
+            out = self.target_mean + self.target_std * out
+        return out
+
+    # ------------------------------------------------------ target scaling
+    def _per_bus(self) -> bool:
+        return self.hparams.get("target_norm", "none") == "per_bus"
+
+    @torch.no_grad()
+    def set_target_stats(self, y: torch.Tensor):
+        """Per-bus mean and std of the training targets ``y`` [S, N, out].
+        Buses whose output never changes (slack angle, PV |V| in PF) get a
+        floor of 1 % of the channel's typical std, so they are learned as
+        almost constant instead of being blown up."""
+        mean, std = y.mean(0), y.std(0)
+        floor = torch.clamp(0.01 * std.mean(0, keepdim=True), min=1e-6)
+        self.target_mean.copy_(mean)
+        self.target_std.copy_(torch.maximum(std, floor))
+        self.target_stats_ready.fill_(True)
+
+    def on_fit_start(self):
+        if not self._per_bus() or bool(self.target_stats_ready):
+            return
+        dm = getattr(self.trainer, "datamodule", None)
+        if dm is None:
+            raise RuntimeError("target_norm='per_bus' needs a datamodule to compute the target statistics")
+        hp = self.hparams
+        y = torch.cat([select_targets(b["targets"], hp.task, hp.out_channels) for b in dm.train_dataloader()])
+        self.set_target_stats(y.to(self.target_mean.device))
 
     # ---------------------------------------------------------------- losses
     def _ensure_graph_buffers(self, batch):
@@ -271,10 +316,11 @@ class GridModel(L.LightningModule):
         preds = self(x, edges)
         full_targets = batch["targets"]
         y = select_targets(full_targets, self.hparams.task, self.hparams.out_channels)
+        p_, y_ = (preds / self.target_std, y / self.target_std) if self._per_bus() else (preds, y)
         if self.hparams.data_loss == "l1":
-            data_loss = torch.nn.functional.l1_loss(preds, y)
+            data_loss = torch.nn.functional.l1_loss(p_, y_)
         else:
-            data_loss = torch.nn.functional.mse_loss(preds, y)
+            data_loss = torch.nn.functional.mse_loss(p_, y_)
 
         topo = batch["topology_ids"]
         last_topo = topo[:, -1] if topo.dim() == 2 else topo

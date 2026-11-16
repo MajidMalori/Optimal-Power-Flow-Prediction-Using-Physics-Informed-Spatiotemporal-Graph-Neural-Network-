@@ -121,6 +121,8 @@ def overfit_check(config, case, model_name, steps=500, lr=3e-3):
     model._ensure_graph_buffers(batch)
     x, edges = model._as_sequence(batch)
     y = select_targets(batch["targets"], model.hparams.task, model.hparams.out_channels)
+    if model._per_bus():
+        model.set_target_stats(y)
     opt = torch.optim.Adam(model.parameters(), lr=lr)
     first = None
     for _ in range(steps):
