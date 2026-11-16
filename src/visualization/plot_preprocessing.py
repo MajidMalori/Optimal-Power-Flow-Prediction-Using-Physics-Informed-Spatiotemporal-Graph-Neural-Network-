@@ -74,7 +74,7 @@ def plot_feature_distribution(case_dir: str, case_name: str, output_path: str) -
         ax_deg = None
 
     # Continuous features box plot
-    bp = ax_cont.boxplot(cont_data, labels=cont_names, patch_artist=True, showfliers=False,
+    bp = ax_cont.boxplot(cont_data, tick_labels=cont_names, patch_artist=True, showfliers=False,
                          medianprops=dict(color='black', linewidth=1.5))
     colors = plt.cm.Set3(np.linspace(0, 1, cont_count))
     for patch, color in zip(bp['boxes'], colors):
@@ -95,7 +95,7 @@ def plot_feature_distribution(case_dir: str, case_name: str, output_path: str) -
     # Structural degree feature (separate scale)
     if has_degree and ax_deg is not None:
         deg_col = flat[:, FeatureIndices.DEGREE]
-        bp_deg = ax_deg.boxplot([deg_col], labels=['degree'], patch_artist=True, showfliers=False,
+        bp_deg = ax_deg.boxplot([deg_col], tick_labels=['degree'], patch_artist=True, showfliers=False,
                                 medianprops=dict(color='black', linewidth=1.5))
         bp_deg['boxes'][0].set_facecolor('#aec6cf')
         bp_deg['boxes'][0].set_alpha(0.8)

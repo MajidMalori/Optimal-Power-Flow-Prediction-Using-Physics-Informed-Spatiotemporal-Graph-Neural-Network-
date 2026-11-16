@@ -161,7 +161,7 @@ def plot_data_profile(config, case_name: str, output_path: str) -> str:
         ren_by_level.append(total_ren)
         labels.append(f'{int(frac*100)}%')
     
-    bp = ax3.boxplot(ren_by_level, labels=labels, patch_artist=True,
+    bp = ax3.boxplot(ren_by_level, tick_labels=labels, patch_artist=True,
                      boxprops=dict(facecolor='lightblue', alpha=0.7),
                      medianprops=dict(color='darkred', linewidth=2),
                      whiskerprops=dict(linewidth=1.5),
