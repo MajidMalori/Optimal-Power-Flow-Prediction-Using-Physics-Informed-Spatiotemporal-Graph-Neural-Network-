@@ -34,7 +34,7 @@ warnings.filterwarnings("ignore", message=".*findfont: Font family.*")
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PROJECT_ROOT)
 
-from src.models import PowerFlowDataModule, SPATIAL_MODELS, RECURRENT_MODELS, get_model_registry
+from src.models import PowerFlowDataModule, get_model_registry
 
 MODEL_REGISTRY = get_model_registry()
 from src.constants import TargetIndices
@@ -46,136 +46,121 @@ logging.getLogger("lightning.pytorch").setLevel(logging.ERROR)
 logging.getLogger("pandapower").setLevel(logging.ERROR)
 logging.getLogger("pypower").setLevel(logging.ERROR)
 
-def get_latest_checkpoint(model_name, case_name):
-    pattern = os.path.join(PROJECT_ROOT, "checkpoints", "**", f"{model_name}_{case_name}", "*.ckpt")
-    files = glob.glob(pattern, recursive=True)
-    if not files:
-        return None
-    return max(files, key=os.path.getmtime)
+def get_latest_checkpoint(model_name, case_name, task="pf"):
+    """Newest checkpoint under checkpoints/<task>/**/<model>_<case>/ (falls
+    back to the old checkpoints/**/ layout)."""
+    for root in (os.path.join(PROJECT_ROOT, "checkpoints", task), os.path.join(PROJECT_ROOT, "checkpoints")):
+        files = glob.glob(os.path.join(root, "**", f"{model_name}_{case_name}", "*.ckpt"), recursive=True)
+        if files:
+            return max(files, key=os.path.getmtime)
+    return None
 
-def run_evaluation(model_name, case_name, ckpt_path, device):
+
+def _to_device(v, dev):
+    if isinstance(v, torch.Tensor):
+        return v.to(dev)
+    if isinstance(v, list) and v:
+        if isinstance(v[0], torch.Tensor):
+            return [t.to(dev) for t in v]
+        if isinstance(v[0], list):  # edge_index_seq: [batch][time]
+            return [[t.to(dev) for t in inner] for inner in v]
+    return v
+
+
+def run_evaluation(model_name, case_name, ckpt_path, device, task="pf"):
+    """Test-split metrics of one checkpoint. Errors are averaged over samples
+    (not over batches), on the same test steps for spatial and temporal models."""
+    from src.models.base import select_targets
+
     config_path = os.path.join(PROJECT_ROOT, "configs", "training.yaml")
     with open(config_path, 'r') as f:
         config = yaml.safe_load(f)
-    
+
+    model = MODEL_REGISTRY[model_name].load_from_checkpoint(ckpt_path, map_location=device, strict=False)
+    model.to(device)
+    model.eval()
+    hp = model.hparams
+    task = hp.get("task", task)
+    temporal = hp.get("temporal", "none") != "none"
+    seq_cfg = int(config['data'].get("seq_len", 1))
+
     data_dir = os.path.join(PROJECT_ROOT, "data", "prep")
     dm = PowerFlowDataModule(
         data_dir=data_dir,
         case_name=case_name,
         batch_size=config['data'].get("batch_size", 32),
-        seq_len=1 if model_name in SPATIAL_MODELS else config['data'].get("seq_len", 1)
+        seq_len=seq_cfg if temporal else 1,
+        task=task,
+        align_seq_len=seq_cfg,
     )
     dm.setup(stage="test")
-    test_loader = dm.test_dataloader()
 
-    ModelClass = MODEL_REGISTRY[model_name]
-    model = ModelClass.load_from_checkpoint(ckpt_path, strict=False)
-    model.to(device)
-    model.eval()
-
-    # 3. Metrics accumulators
-    mae_vm = []
-    mae_va = []
-    mse_vm = []
-    mse_va = []
-    
-    p_satisfied = 0
-    q_satisfied = 0
-    v_satisfied = 0
-    s_satisfied = 0
-    total_samples = 0
-    total_nodes = 0
-    total_branches = 0
-    feasible_count = 0
-
-    inference_times = []
-    
+    sums = {k: 0.0 for k in ("ae_vm", "ae_va", "se_vm", "se_va", "ae_pg", "ae_qg", "power_balance",
+                             "voltage_limit", "branch_capacity")}
+    counts = {k: 0 for k in ("p_satisfied", "q_satisfied", "v_satisfied", "s_satisfied", "total_p_q",
+                             "total_s", "feasible_samples", "total_samples")}
+    n, inference_times = 0, []
 
     with torch.no_grad():
-        for batch in test_loader:
-            # Move batch to device, handling tensors and nested list structures
-            def _to_device(v, dev):
-                if isinstance(v, torch.Tensor):
-                    return v.to(dev)
-                if isinstance(v, list) and v:
-                    if isinstance(v[0], torch.Tensor):
-                        return [t.to(dev) for t in v]
-                    if isinstance(v[0], list):  # e.g. edge_index_seq: [batch][time]
-                        return [[t.to(dev) for t in inner] for inner in v]
-                return v
+        for batch in dm.test_dataloader():
             batch = {k: _to_device(v, device) for k, v in batch.items()}
-            
-            x = batch["features"]
-            targets = batch["targets"]
-            topo_ids = batch["topology_ids"]
-
-            is_recurrent = model_name in RECURRENT_MODELS
-            edge_index = batch["edge_index_seq"] if is_recurrent else batch["edge_index"]
-
+            physics = model._get_physics_loss(batch)
+            x, edges = model._as_sequence(batch)
             if device.type == "cuda":
                 torch.cuda.synchronize()
             start = time.perf_counter()
-            
-            preds = model(x, edge_index)
-
+            preds = model(x, edges)
             if device.type == "cuda":
                 torch.cuda.synchronize()
-            end = time.perf_counter()
-            inference_times.append((end - start) / x.size(0))
+            inference_times.append((time.perf_counter() - start) / x.size(0))
 
-            from src.constants import TargetIndices
-            targets_vm = targets[..., TargetIndices.VM]
-            targets_va = targets[..., TargetIndices.VA]
-            
-            err_vm = torch.abs(preds[..., 0] - targets_vm)
-            err_va = torch.abs(preds[..., 1] - targets_va)
-            
-            mae_vm.append(err_vm.mean().item())
-            mae_va.append(err_va.mean().item())
-            
-            mse_vm.append((err_vm**2).mean().item())
-            mse_va.append((err_va**2).mean().item())
+            targets = batch["targets"]
+            y = select_targets(targets, hp.task, hp.out_channels)
+            err = (preds - y).abs()
+            bs = x.size(0)
+            n += bs
+            sums["ae_vm"] += err[..., 0].mean(-1).sum().item()
+            sums["ae_va"] += err[..., 1].mean(-1).sum().item()
+            sums["se_vm"] += (err[..., 0] ** 2).mean(-1).sum().item()
+            sums["se_va"] += (err[..., 1] ** 2).mean(-1).sum().item()
+            if preds.shape[-1] >= 4:
+                sums["ae_pg"] += err[..., 2].mean(-1).sum().item()
+                sums["ae_qg"] += err[..., 3].mean(-1).sum().item()
 
-            physics = model._get_physics_loss(batch)
-            
-            eval_topo_ids = topo_ids[:, -1] if is_recurrent else topo_ids
-            
-            res = physics.evaluate_constraints(
-                vm_pred=preds[..., 0],
-                va_pred=preds[..., 1],
-                targets=targets,
-                topology_ids=eval_topo_ids,
-                p_gen_pred=preds[..., 2] if preds.shape[-1] >= 4 else None,
-                q_gen_pred=preds[..., 3] if preds.shape[-1] >= 4 else None,
-            )
+            topo = batch["topology_ids"]
+            last_topo = topo[:, -1] if topo.dim() == 2 else topo
+            gen = (preds[..., 2], preds[..., 3]) if preds.shape[-1] >= 4 else (None, None)
+            phys = physics(preds[..., 0], preds[..., 1], targets, last_topo, p_gen_pred=gen[0], q_gen_pred=gen[1])
+            for k in ("power_balance", "voltage_limit", "branch_capacity"):
+                sums[k] += float(phys[f"{k}_loss"]) * bs
+            res = physics.evaluate_constraints(preds[..., 0], preds[..., 1], targets, last_topo,
+                                               p_gen_pred=gen[0], q_gen_pred=gen[1])
+            for k in counts:
+                counts[k] += int(res[k])
 
-            p_satisfied += res["p_satisfied"]
-            q_satisfied += res["q_satisfied"]
-            v_satisfied += res["v_satisfied"]
-            s_satisfied += res["s_satisfied"]
-            total_nodes += res["total_p_q"]
-            total_branches += res["total_s"]
-            feasible_count += res["feasible_samples"]
-            total_samples += res["total_samples"]
-
-    avg_inf_time = np.mean(inference_times)
-    
-    # No verbose per-model reporting here; we sum it all up at the end.
-
-    return {
+    out = {
         "case": case_name,
         "model": model_name,
-        "mae_vm": np.mean(mae_vm),
-        "mae_va": np.mean(mae_va),
-        "mse_vm": np.mean(mse_vm),
-        "mse_va": np.mean(mse_va),
-        "feasibility": feasible_count / total_samples,
-        "p_sat": p_satisfied / total_nodes,
-        "q_sat": q_satisfied / total_nodes,
-        "v_sat": v_satisfied / total_nodes,
-        "s_sat": s_satisfied / total_branches,
-        "avg_inf_ms": avg_inf_time * 1000
+        "task": task,
+        "samples": n,
+        "mae_vm": sums["ae_vm"] / n,
+        "mae_va": sums["ae_va"] / n,
+        "mse_vm": sums["se_vm"] / n,
+        "mse_va": sums["se_va"] / n,
+        "power_balance": sums["power_balance"] / n,
+        "voltage_limit": sums["voltage_limit"] / n,
+        "branch_capacity": sums["branch_capacity"] / n,
+        "feasibility": counts["feasible_samples"] / max(1, counts["total_samples"]),
+        "p_sat": counts["p_satisfied"] / max(1, counts["total_p_q"]),
+        "q_sat": counts["q_satisfied"] / max(1, counts["total_p_q"]),
+        "v_sat": counts["v_satisfied"] / max(1, counts["total_p_q"]),
+        "s_sat": counts["s_satisfied"] / max(1, counts["total_s"]) if counts["total_s"] else 1.0,
+        "avg_inf_ms": float(np.mean(inference_times)) * 1000,
     }
+    if hp.out_channels >= 4:
+        out["mae_pg"] = sums["ae_pg"] / n
+        out["mae_qg"] = sums["ae_qg"] / n
+    return out
 
 def run_solver_benchmark(case_name, config):
     """Run classical solvers once per case for speed/accuracy reference."""
@@ -195,6 +180,14 @@ def run_solver_benchmark(case_name, config):
     for alg in solvers:
         times = []
         vm_result, va_result = None, None
+        try:  # untimed first run: numba compilation and pandapower caches
+            old_stdout = sys.stdout
+            sys.stdout = devnull
+            pp.runpp(net, algorithm=alg)
+        except Exception:
+            pass
+        finally:
+            sys.stdout = old_stdout
         for _ in range(solver_trials):
             try:
                 old_stdout = sys.stdout
@@ -228,6 +221,7 @@ def run_solver_benchmark(case_name, config):
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument("--task", choices=["pf", "opf"], default="pf")
     parser.add_argument("--case", type=str, default="case33")
     parser.add_argument("--model", type=str, default="all")
     parser.add_argument("--checkpoint", type=str, default=None)
@@ -244,7 +238,8 @@ def main():
     else:
         cases = [args.case if args.case.startswith("case") else f"case{args.case}"]
 
-    model_list = list(MODEL_REGISTRY.keys()) if args.model.lower() == "all" else [args.model]
+    model_list = ([m for m in MODEL_REGISTRY if m != "GridModel"] if args.model.lower() == "all"
+                  else args.model.split(","))
 
     results = []
     
@@ -252,8 +247,8 @@ def main():
         print(f"\nEvaluation: {case}")
         print("-" * 40)
         
-        # Reports go to reports/evaluation/standard/[case]
-        benchmark_dir = os.path.join(PROJECT_ROOT, "reports", "evaluation", "standard", case)
+        # Reports go to reports/<task>/evaluation/<case>
+        benchmark_dir = os.path.join(PROJECT_ROOT, "reports", args.task, "evaluation", case)
         if os.path.exists(benchmark_dir):
             shutil.rmtree(benchmark_dir)
         os.makedirs(benchmark_dir, exist_ok=True)
@@ -268,11 +263,11 @@ def main():
         
         for model_name in pbar:
             pbar.set_postfix_str(f"Processing {model_name}... ")
-            ckpt = args.checkpoint if args.checkpoint else get_latest_checkpoint(model_name, case)
+            ckpt = args.checkpoint if args.checkpoint else get_latest_checkpoint(model_name, case, args.task)
             if not ckpt:
                 continue
             try:
-                res = run_evaluation(model_name, case, ckpt, device)
+                res = run_evaluation(model_name, case, ckpt, device, args.task)
                 res["solver_speeds"] = solver_speeds
                 res["solver_accuracy"] = solver_accuracy
                 # Calculate speedup vs NR
@@ -357,6 +352,11 @@ def main():
                     "Q_Sat_pct": res['q_sat'] * 100,
                     "V_Sat_pct": res['v_sat'] * 100,
                     "S_Sat_pct": res['s_sat'] * 100,
+                    "Feasible_pct": res['feasibility'] * 100,
+                    "Power_balance": res['power_balance'],
+                    "MAE_PG": res.get('mae_pg', np.nan),
+                    "MAE_QG": res.get('mae_qg', np.nan),
+                    "Samples": res['samples'],
                     "Avg_Inf_ms": res['avg_inf_ms']
                 }
                 for alg in solver_keys:

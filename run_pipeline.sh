@@ -11,7 +11,8 @@ DO_CASE_57=true
 DO_CASE_118=true
 
 # Configurations
-SAMPLES=10008
+TASK=pf                    # pf or opf: data, checkpoints and reports go under <task>/
+SAMPLES=2880               # time steps per renewable fraction (configs/data_generation.yaml)
 EPOCHS=200
 MODELS="all"
 # Environment variables to keep things clean
@@ -30,6 +31,7 @@ DO_PREPROCESS=true         # Set to false to skip preprocessing
 DO_TRAIN=true              # Set to false to skip training
 DO_EVALUATE=true           # Set to false to skip evaluation
 DO_UNCERTAINTY=true        # Set to false to skip uncertainty
+DO_WARMSTART=true          # Set to false to skip the warm-start / repair benchmark
 
 echo "=========================================================="
 echo "    STARTING ISOLATED PARALLEL PIPELINES (33, 57, 118)"
@@ -53,14 +55,14 @@ mkdir -p logs/pipeline_logs
 # Define a function that runs the ENTIRE pipeline for a single case
 run_case_pipeline() {
     local case_id=$1
-    local log_dir="logs/pipeline_logs/case${case_id}"
+    local log_dir="logs/pipeline_logs/${TASK}/case${case_id}"
     mkdir -p "$log_dir"
     local log_prefix="${log_dir}/case${case_id}"
     echo "[Case $case_id] Starting Full Pipeline..."
 
     # 1. Generate Data (Optional)
     if [ "$DO_GENERATE" = true ]; then
-        python scripts/generate_data.py --case $case_id --timestep $SAMPLES > "${log_prefix}_generation.txt" 2>&1
+        python scripts/generate_data.py --task $TASK --case $case_id --timesteps $SAMPLES > "${log_prefix}_generation.txt" 2>&1
         if [ $? -ne 0 ]; then echo "❌ [Case $case_id] Failed at Data Generation"; return 1; fi
         echo "✅ [Case $case_id] Data Generation Complete"
     else
@@ -69,7 +71,7 @@ run_case_pipeline() {
 
     # 2. Preprocess Data (Optional)
     if [ "$DO_PREPROCESS" = true ]; then
-        python scripts/preprocess_data.py --case $case_id > "${log_prefix}_preprocess.txt" 2>&1
+        python scripts/preprocess_data.py --task $TASK --case $case_id > "${log_prefix}_preprocess.txt" 2>&1
         if [ $? -ne 0 ]; then echo "❌ [Case $case_id] Failed at Preprocessing"; return 1; fi
         echo "✅ [Case $case_id] Preprocessing Complete"
     else
@@ -78,7 +80,7 @@ run_case_pipeline() {
 
     # 3. Train Models (Optional)
     if [ "$DO_TRAIN" = true ]; then
-        python scripts/train.py --models "$MODELS" --epochs $EPOCHS --case $case_id > "${log_prefix}_training.txt" 2>&1
+        python scripts/train.py --task $TASK --models "$MODELS" --epochs $EPOCHS --case $case_id > "${log_prefix}_training.txt" 2>&1
         if [ $? -ne 0 ]; then echo "❌ [Case $case_id] Failed at Training"; return 1; fi
         echo "✅ [Case $case_id] Training Complete ($EPOCHS epochs)"
     else
@@ -87,7 +89,7 @@ run_case_pipeline() {
 
     # 4. Evaluation Benchmark
     if [ "$DO_EVALUATE" = true ]; then
-        python scripts/evaluate.py --case $case_id > "${log_prefix}_evaluation.txt" 2>&1
+        python scripts/evaluate.py --task $TASK --case $case_id > "${log_prefix}_evaluation.txt" 2>&1
         echo "✅ [Case $case_id] Benchmarks Complete"
     else
         echo "⏭️  [Case $case_id] Skipping Evaluation (DO_EVALUATE=false)"
@@ -95,10 +97,18 @@ run_case_pipeline() {
     
     # 5. Uncertainty Analysis
     if [ "$DO_UNCERTAINTY" = true ]; then
-        python scripts/analyze_uncertainty.py --case $case_id > "${log_prefix}_uncertainty.txt" 2>&1
+        python scripts/analyze_uncertainty.py --task $TASK --case $case_id > "${log_prefix}_uncertainty.txt" 2>&1
         echo "✅ [Case $case_id] Uncertainty Complete"
     else
         echo "⏭️  [Case $case_id] Skipping Uncertainty Analysis (DO_UNCERTAINTY=false)"
+    fi
+
+    # 6. Warm-start and predict-then-repair benchmark
+    if [ "$DO_WARMSTART" = true ]; then
+        python scripts/benchmark_warmstart.py --task $TASK --case $case_id > "${log_prefix}_warmstart.txt" 2>&1
+        echo "✅ [Case $case_id] Warm-start Benchmark Complete"
+    else
+        echo "⏭️  [Case $case_id] Skipping Warm-start Benchmark (DO_WARMSTART=false)"
     fi
     
     echo "🎉 [Case $case_id] PIPELINE FINISHED SUCCESSFULLY!"

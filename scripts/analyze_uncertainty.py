@@ -34,7 +34,7 @@ warnings.filterwarnings("ignore", message=".*findfont: Font family.*")
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PROJECT_ROOT)
 
-from src.models import PowerFlowDataModule, SPATIAL_MODELS, RECURRENT_MODELS, get_model_registry
+from src.models import PowerFlowDataModule, get_model_registry
 
 MODEL_REGISTRY = get_model_registry()
 from src.constants import TargetIndices
@@ -42,35 +42,38 @@ from src.visualization.plot_uncertainty import plot_spatial_comparison_grid, plo
 
 logging.getLogger("lightning.pytorch").setLevel(logging.ERROR)
 
-def get_latest_checkpoint(model_name, case_name):
-    pattern = os.path.join(PROJECT_ROOT, "checkpoints", "**", f"{model_name}_{case_name}", "*.ckpt")
-    files = glob.glob(pattern, recursive=True)
-    if not files:
-        return None
-    return max(files, key=os.path.getmtime)
+def get_latest_checkpoint(model_name, case_name, task="pf"):
+    for root in (os.path.join(PROJECT_ROOT, "checkpoints", task), os.path.join(PROJECT_ROOT, "checkpoints")):
+        files = glob.glob(os.path.join(root, "**", f"{model_name}_{case_name}", "*.ckpt"), recursive=True)
+        if files:
+            return max(files, key=os.path.getmtime)
+    return None
 
-def run_uncertainty_analysis(model_name, case_name, ckpt_path, device, num_tta=10):
+def run_uncertainty_analysis(model_name, case_name, ckpt_path, device, num_tta=10, task="pf"):
     # 1. Load Data
     config_path = os.path.join(PROJECT_ROOT, "configs", "training.yaml")
     with open(config_path, 'r') as f:
         config = yaml.safe_load(f)
     
-    # Initialize DataModule correctly
+    # 2. Load Model (its hyperparameters decide task and window length)
+    ModelClass = MODEL_REGISTRY[model_name]
+    model = ModelClass.load_from_checkpoint(ckpt_path, map_location=device, strict=False)
+    model.to(device)
+    model.eval()
+    temporal = model.hparams.get("temporal", "none") != "none"
+    seq_cfg = int(config['data'].get("seq_len", 1))
+
     data_dir = os.path.join(PROJECT_ROOT, "data", "prep")
     dm = PowerFlowDataModule(
         data_dir=data_dir,
         case_name=case_name,
         batch_size=config['data'].get("batch_size", 32),
-        seq_len=1 if model_name in SPATIAL_MODELS else config['data'].get("seq_len", 1)
+        seq_len=seq_cfg if temporal else 1,
+        task=model.hparams.get("task", task),
+        align_seq_len=seq_cfg,
     )
     dm.setup(stage="test")
     test_loader = dm.test_dataloader()
-
-    # 2. Load Model
-    ModelClass = MODEL_REGISTRY[model_name]
-    model = ModelClass.load_from_checkpoint(ckpt_path, strict=False)
-    model.to(device)
-    model.eval()
 
     # Store predictions, targets, and renewable fractions for uncertainty analysis
     all_preds = []
@@ -91,12 +94,9 @@ def run_uncertainty_analysis(model_name, case_name, ckpt_path, device, num_tta=1
                 return v
             batch = {k: _to_device(v, device) for k, v in batch.items()}
             
-            x = batch["features"]
+            model._ensure_graph_buffers(batch)
             targets = batch["targets"]
-
-            # Handle Spatial vs Recurrent batch keys
-            is_recurrent = model_name in RECURRENT_MODELS
-            edge_index = batch["edge_index_seq"] if is_recurrent else batch["edge_index"]
+            x, edge_index = model._as_sequence(batch)
 
             # --- TTA Parameters ---
             unc_cfg = config.get("evaluation", {}).get("uncertainty", {})
@@ -121,7 +121,7 @@ def run_uncertainty_analysis(model_name, case_name, ckpt_path, device, num_tta=1
                 
                 # Forward pass
                 p = model(x_perturbed, edge_index)
-                tta_preds.append(p)
+                tta_preds.append(p[..., :2])  # |V| and theta (OPF models also predict Pg, Qg)
             
             tta_preds = torch.stack(tta_preds) # [M, B, N, 2]
             
@@ -143,23 +143,22 @@ def run_uncertainty_analysis(model_name, case_name, ckpt_path, device, num_tta=1
     preds_np = np.concatenate(all_preds, axis=0) # (N, nodes)
     targets_np = np.concatenate(all_targets, axis=0) # (N, nodes, 2)
     
-    n_samples = preds_np.shape[0]
-    num_fractions = 6 # Standard for this project
-    n_per_frac = n_samples // num_fractions
-    
-    unique_fractions = [0.0, 0.2, 0.4, 0.6, 0.8, 1.0]
-    
+    # Renewable fraction of every prediction, from the test split's segment ids
+    # (the old code assumed 6 equally sized fractions).
+    ds = dm.test_dataset
+    rows = (ds.index + (dm.seq_len - 1)).numpy() if dm.seq_len > 1 else ds.index.numpy()
+    seg_path = os.path.join(dm.data_dir, "test_segment_ids.pt")
+    seg = torch.load(seg_path, weights_only=True).numpy()[rows] if os.path.exists(seg_path) else np.zeros(len(rows), int)
+    unique_fractions = dm.meta.get("fractions", [0.0])
+
     uncertainty_results = {}
     for i, frac in enumerate(unique_fractions):
-        start_idx = i * n_per_frac
-        # Ensure we cover the whole set in the last fraction
-        end_idx = (i + 1) * n_per_frac if i < num_fractions - 1 else n_samples
-        
-        if start_idx >= n_samples: break
-        
+        sel = seg == i
+        if not sel.any():
+            continue
         # TTA-based uncertainty is already in all_preds
-        uncertainty = preds_np[start_idx:end_idx] # (M, nodes)
-        
+        uncertainty = preds_np[sel] # (M, nodes)
+
         # Spatial: Average uncertainty per node
         spatial_unc = np.mean(uncertainty, axis=0)
         
@@ -195,6 +194,7 @@ def run_uncertainty_analysis(model_name, case_name, ckpt_path, device, num_tta=1
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument("--task", choices=["pf", "opf"], default="pf")
     parser.add_argument("--case", type=str, default="case33")
     parser.add_argument("--model", type=str, default="all")
     parser.add_argument("--checkpoint", type=str, default=None)
@@ -208,14 +208,15 @@ def main():
     else:
         cases = [args.case if args.case.startswith("case") else f"case{args.case}"]
 
-    model_list = list(MODEL_REGISTRY.keys()) if args.model.lower() == "all" else [args.model]
+    model_list = ([m for m in MODEL_REGISTRY if m != "GridModel"] if args.model.lower() == "all"
+                  else args.model.split(","))
 
     for case in cases:
         print(f"\nUncertainty Analysis: {case}")
         print("-" * 40)
         
         # Reports go to reports/evaluation/uncertainty/[case]
-        uncertainty_dir = os.path.join(PROJECT_ROOT, "reports", "evaluation", "uncertainty", case)
+        uncertainty_dir = os.path.join(PROJECT_ROOT, "reports", args.task, "uncertainty", case)
         if os.path.exists(uncertainty_dir):
             shutil.rmtree(uncertainty_dir)
         os.makedirs(uncertainty_dir, exist_ok=True)
@@ -229,11 +230,11 @@ def main():
         
         for model_name in pbar:
             pbar.set_postfix_str(f"Processing {model_name}... ")
-            ckpt = args.checkpoint if args.checkpoint else get_latest_checkpoint(model_name, case)
+            ckpt = args.checkpoint if args.checkpoint else get_latest_checkpoint(model_name, case, args.task)
             if not ckpt:
                 continue
             try:
-                res = run_uncertainty_analysis(model_name, case, ckpt, device, num_tta=args.tta_samples)
+                res = run_uncertainty_analysis(model_name, case, ckpt, device, num_tta=args.tta_samples, task=args.task)
                 all_results.append(res)
                 
                 # Immediate Uncertainty Plotting
