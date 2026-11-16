@@ -20,6 +20,8 @@ Usage:
     python scripts/quick_compare.py --task pf --case 33
     python scripts/quick_compare.py --task opf --case 33 --models PIGCN,MLP --seeds 0,1,2,3,4 --epochs 40
     python scripts/quick_compare.py --task pf --case 33 --overfit-only
+    python scripts/quick_compare.py --task pf --case 57 --models PIGCN,DynamicGCN \
+        --set physics_loss.physics_warmup_epochs=10 --tag warmup
 
 Outputs: reports/<task>/quick_compare/<case>/{runs.csv, summary.csv, overfit.csv}
 """
@@ -95,7 +97,7 @@ def overfit_check(config, case, model_name, steps=500, lr=3e-3):
     cfg = run_config(config, case, model_name)
     L.seed_everything(0, verbose=False)
     dm = make_dm(cfg, case, model_name)
-    model = build_model(cfg, num_nodes=int(dm.ybus_base.shape[0]))
+    model = build_model(cfg, num_nodes=int(dm.ybus_base.shape[0]), in_channels=int(dm.meta.get("num_features", 11)))
     batch = next(iter(dm.train_dataloader()))
     model._ensure_graph_buffers(batch)
     x, edges = model._as_sequence(batch)
@@ -122,7 +124,7 @@ def train_once(config, case, model_name, seed, epochs, workdir):
     cfg = run_config(config, case, model_name)
     L.seed_everything(seed, verbose=False)
     dm = make_dm(cfg, case, model_name)
-    model = build_model(cfg, num_nodes=int(dm.ybus_base.shape[0]))
+    model = build_model(cfg, num_nodes=int(dm.ybus_base.shape[0]), in_channels=int(dm.meta.get("num_features", 11)))
     ckpt = ModelCheckpoint(dirpath=os.path.join(workdir, f"{model_name}_s{seed}"), monitor="val_data_loss",
                            mode="min", save_top_k=1)
     trainer = L.Trainer(max_epochs=epochs, logger=False, callbacks=[ckpt], enable_progress_bar=False,
@@ -158,20 +160,30 @@ def main():
     p.add_argument("--config", default=os.path.join(PROJECT_ROOT, "configs", "training.yaml"))
     p.add_argument("--overfit-only", action="store_true")
     p.add_argument("--skip-overfit", action="store_true")
+    p.add_argument("--set", action="append", default=[], metavar="SECTION.KEY=VALUE",
+                   help="Override a config value, e.g. --set physics_loss.physics_warmup_epochs=10 (repeatable)")
+    p.add_argument("--tag", default="", help="Suffix for the output folder, to keep variants apart")
     args = p.parse_args()
 
     case = args.case if args.case.startswith("case") else f"case{args.case}"
     with open(args.config) as fh:
         config = yaml.safe_load(fh)
     config["data"]["task"] = args.task
+    for item in args.set:
+        key, val = item.split("=", 1)
+        sec, k = key.split(".", 1)
+        if config.get(sec) is None:
+            config[sec] = {}
+        config[sec][k] = yaml.safe_load(val)
     models = ([m for m in MODEL_REGISTRY if m != "GridModel"] if args.models == "all"
               else [m.strip() for m in args.models.split(",")])
     seeds = [int(s) for s in args.seeds.split(",")]
-    out_dir = os.path.join(PROJECT_ROOT, "reports", args.task, "quick_compare", case)
+    out_dir = os.path.join(PROJECT_ROOT, "reports", args.task, "quick_compare", case + (f"_{args.tag}" if args.tag else ""))
     os.makedirs(out_dir, exist_ok=True)
     pd.set_option("display.width", 200)
 
-    print(f"Quick compare | task={args.task} case={case} | models={len(models)} seeds={seeds} epochs={args.epochs}")
+    print(f"Quick compare | task={args.task} case={case} | models={len(models)} seeds={seeds} epochs={args.epochs}"
+          + (f" | overrides: {args.set}" if args.set else ""))
 
     if not args.skip_overfit:
         print("\n[1] Overfit check (one batch, 500 steps): loss should fall below 10 % of its start")

@@ -7,7 +7,7 @@ data:
 
 model:
   name: "PIResnetGCLSTM"  # Options: StandardGCN, DynamicGCN, PIGCN, PIGCLSTM, PIGCGRU, PIResnetGCLSTM, PIResnetGCGRU
-  in_channels: 11
+  in_channels: 20   # overridden by the dataset (normalization.json: num_features)
   gcn_hidden: 64
   lstm_hidden: 64
   gru_hidden: 64
@@ -33,6 +33,8 @@ physics_loss:
   lambda_power_balance: 0.1     # Weight for AC power flow equation violation
   lambda_voltage_limit: 0.01    # Weight for voltage bound violations
   lambda_branch_capacity: 0.01  # Weight for branch thermal limit violations
+  physics_warmup_epochs: 0      # ramp the physics weight 0 -> 1 over this many epochs (0 = off)
+  physics_relative: false       # power mismatch relative to load size (scale-free across cases)
 
 trainer:
   seed: 42

@@ -47,7 +47,9 @@ POWER_FEATURE_INDICES = [
     FeatureIndices.P_EXT_GRID, FeatureIndices.Q_EXT_GRID,
     FeatureIndices.P_CONV, FeatureIndices.Q_CONV,
     FeatureIndices.P_REN, FeatureIndices.Q_REN,
+    FeatureIndices.PG_MAX, FeatureIndices.PG_MIN, FeatureIndices.QG_MAX, FeatureIndices.QG_MIN,
 ]
+COST_FEATURE_INDICES = [FeatureIndices.COST_C1, FeatureIndices.COST_C2]
 
 # Target indices 0-7 are the same power quantities
 POWER_TARGET_INDICES = list(range(8))
@@ -62,7 +64,8 @@ def get_case_files(raw_dir: str, case_name: str):
     return feat_files, targ_files, topo_files
 
 
-def per_unit_normalize(features: np.ndarray, targets: np.ndarray, s_base: float, max_degree: float):
+def per_unit_normalize(features: np.ndarray, targets: np.ndarray, s_base: float, max_degree: float,
+                       cost_scale=None):
     """
     Apply per-unit normalization in-place.
     Power columns (MW/MVar) are divided by S_base.
@@ -77,6 +80,9 @@ def per_unit_normalize(features: np.ndarray, targets: np.ndarray, s_base: float,
         features[:, :, idx] /= s_base
 
     features[:, :, FeatureIndices.DEGREE] /= max_degree
+    if features.shape[2] > FeatureIndices.COST_C2:
+        for idx, scale in zip(COST_FEATURE_INDICES, cost_scale if cost_scale is not None else (1.0, 1.0)):
+            features[:, :, idx] /= scale
 
     # Mean-center voltage magnitude around nominal (1.0 p.u.)
     features[:, :, FeatureIndices.VM] -= 1.0
@@ -160,8 +166,14 @@ def preprocess_case(case_name: str, raw_dir: str, processed_dir: str, config: di
     os.makedirs(case_dir, exist_ok=True)
 
     max_degree = 1.0
+    cost_scale = [1e-12, 1e-12]
     for ff in feat_files:
-        max_degree = max(max_degree, float(np.load(ff, mmap_mode='r')[:, :, FeatureIndices.DEGREE].max()))
+        arr = np.load(ff, mmap_mode='r')
+        max_degree = max(max_degree, float(arr[:, :, FeatureIndices.DEGREE].max()))
+        if arr.shape[2] == NUM_FEATURES:
+            for j, idx in enumerate(COST_FEATURE_INDICES):
+                cost_scale[j] = max(cost_scale[j], float(np.abs(arr[:, :, idx]).max()))
+    cost_scale = [c if c > 1e-9 else 1.0 for c in cost_scale]
 
     print(f"\n{case_name} | {len(feat_files)} fractions | s_base={s_base} MVA | max_degree={max_degree:.0f}")
     parts = {k: {n: [] for n in ('features', 'targets', 'topology_ids', 'valid', 'segment_ids', 'objective')}
@@ -178,7 +190,7 @@ def preprocess_case(case_name: str, raw_dir: str, processed_dir: str, config: di
         if features.shape[2] != NUM_FEATURES:
             print(f"  Warning: {ff} has {features.shape[2]} features, expected {NUM_FEATURES}. Skipping.")
             continue
-        features, targets = per_unit_normalize(features, targets, s_base, max_degree)
+        features, targets = per_unit_normalize(features, targets, s_base, max_degree, cost_scale)
         tr, va = time_based_split(n, train_r, val_r)
         for split, sl in (('train', slice(0, tr)), ('val', slice(tr, va)), ('test', slice(va, n))):
             parts[split]['features'].append(features[sl])
@@ -217,6 +229,8 @@ def preprocess_case(case_name: str, raw_dir: str, processed_dir: str, config: di
         'task': raw_meta.get('task'),
         's_base': s_base,
         'max_degree': max_degree,
+        'cost_scale': cost_scale,
+        'feature_names': list(FeatureIndices.FEATURE_NAMES),
         'vm_nominal': 1.0,
         'num_features': NUM_FEATURES,
         'num_targets': NUM_TARGETS,

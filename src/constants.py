@@ -1,8 +1,13 @@
 # --- Indices ---
 class FeatureIndices:
     P_LOAD=0; Q_LOAD=1; P_EXT_GRID=2; Q_EXT_GRID=3; P_CONV=4; Q_CONV=5; P_REN=6; Q_REN=7; VM=8; VA=9; DEGREE=10
-    FEATURE_NAMES = ['p_load', 'q_load', 'p_ext_grid', 'q_ext_grid', 'p_conv', 'q_conv', 'p_ren', 'q_ren', 'vm', 'va', 'degree']
-    NUM_FEATURES = 11
+    # Generator description of the bus (static network data, known before solving):
+    # dispatchable limits of slack + conventional units, their cost, bus type,
+    # and (PF only) the voltage set-point of the bus, stored as deviation from 1 p.u.
+    PG_MAX=11; PG_MIN=12; QG_MAX=13; QG_MIN=14; COST_C1=15; COST_C2=16; IS_SLACK=17; IS_PV=18; VM_SET=19
+    FEATURE_NAMES = ['p_load', 'q_load', 'p_ext_grid', 'q_ext_grid', 'p_conv', 'q_conv', 'p_ren', 'q_ren', 'vm', 'va', 'degree',
+                     'pg_max', 'pg_min', 'qg_max', 'qg_min', 'cost_c1', 'cost_c2', 'is_slack', 'is_pv', 'vm_set']
+    NUM_FEATURES = 20
     NUM_TARGETS = 10  # Added for direct import compatibility
 
 class TargetIndices:

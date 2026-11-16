@@ -75,6 +75,8 @@ class GridModel(L.LightningModule):
         lambda_power_balance: float = 0.1,
         lambda_voltage_limit: float = 0.01,
         lambda_branch_capacity: float = 0.01,
+        physics_warmup_epochs: int = 0,
+        physics_relative: bool = False,
         data_loss: str = "mse",
         task: str = "pf",
         num_nodes: int | None = None,
@@ -209,6 +211,7 @@ class GridModel(L.LightningModule):
                 lambda_power=self.hparams.lambda_power_balance,
                 lambda_voltage=self.hparams.lambda_voltage_limit,
                 lambda_branch=self.hparams.lambda_branch_capacity,
+                relative_power=self.hparams.physics_relative,
             )
         if self._static_edges is None:
             self._static_edges = edge_index_from_ybus(batch["ybus"])
@@ -229,7 +232,7 @@ class GridModel(L.LightningModule):
         gen = (preds[..., 2], preds[..., 3]) if preds.shape[-1] >= 4 else (None, None)
         phys = self._physics(preds[..., 0], preds[..., 1], full_targets, last_topo,
                              p_gen_pred=gen[0], q_gen_pred=gen[1])
-        loss = data_loss + phys["physics_loss"] if self.hparams.physics else data_loss
+        loss = data_loss + self.physics_weight() * phys["physics_loss"] if self.hparams.physics else data_loss
 
         bs = x.size(0)
         self.log(f"{stage}_loss", loss, prog_bar=True, batch_size=bs)
@@ -245,6 +248,15 @@ class GridModel(L.LightningModule):
                 self.log(f"{stage}_mae_pg", err[..., 2].mean(), batch_size=bs)
                 self.log(f"{stage}_mae_qg", err[..., 3].mean(), batch_size=bs)
         return loss
+
+    def physics_weight(self) -> float:
+        """Ramp the physics penalty linearly from 0 to 1 over the first
+        ``physics_warmup_epochs`` epochs, so the model first learns a sensible
+        state from the data before the constraint residuals dominate."""
+        n = int(self.hparams.physics_warmup_epochs or 0)
+        if n <= 0 or self._trainer is None:
+            return 1.0
+        return min(1.0, (self.current_epoch + 1) / n)
 
     def training_step(self, batch, _):
         return self._shared_step(batch, "train")

@@ -16,7 +16,15 @@ P/Q conv       measured generator output                0 (decision variable)
 P/Q ren        measured renewable output                available renewable P, Q=0
 VM / VA        PMU measurement at PMU buses (optional)  PMU measurement (optional)
 DEGREE         bus degree in the current topology       same
+PG/QG limits   limits of slack + conventional units     same
+COST c1, c2    0                                         capacity-weighted cost of those units
+IS_SLACK/IS_PV bus type flags                           same
+VM_SET         voltage set-point - 1 at PV/slack buses   0 (decision variable)
 =============  ======================================  ===========================
+
+The generator columns are what a bus-level model needs to know *where* the
+dispatch can go. Without them a GNN cannot fit the OPF targets at all (it has
+no way to tell a generator bus from a load bus); see revision log F28.
 
 Measurement noise is zero-mean Gaussian: multiplicative on powers and |V|
 (``x * (1 + N(0, s))``), additive on angles (``theta + N(0, s)``). The
@@ -69,7 +77,7 @@ def extract_sample(
     rng: np.random.Generator,
     ren_avail_by_bus: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Return ``(features [N, 11], targets [N, 10], bus_types [N])``."""
+    """Return ``(features [N, NUM_FEATURES], targets [N, 10], bus_types [N])``."""
     n = len(net.bus)
     opts = feature_options(task, config)
     bus_types = identify_bus_types(net)
@@ -104,7 +112,49 @@ def extract_sample(
         feats[idx, FI.VA] = va[idx] + rng.normal(0.0, sa, len(idx))
 
     feats[:, FI.DEGREE] = bus_degree(net)
+    _generator_columns(net, task, feats, bus_types)
     return feats, targets.astype(np.float32), bus_types
+
+
+def _generator_columns(net: pp.pandapowerNet, task: str, feats: np.ndarray, bus_types: np.ndarray) -> None:
+    """Per-bus limits, cost and type of the dispatchable (slack + conventional) units."""
+    pos = {b: i for i, b in enumerate(net.bus.index)}
+    costs = {}
+    if len(net.poly_cost):
+        for et, el, c1, c2 in net.poly_cost[["et", "element", "cp1_eur_per_mw", "cp2_eur_per_mw2"]].itertuples(index=False):
+            costs[(et, int(el))] = (float(c1), float(c2))
+    weight = np.zeros(len(pos))
+    for et, frame in (("ext_grid", net.ext_grid), ("gen", net.gen)):
+        if not len(frame):
+            continue
+        for idx, row in frame.iterrows():
+            if not bool(row.get("in_service", True)):
+                continue
+            i = pos[row["bus"]]
+            pmax = float(row.get("max_p_mw", np.nan))
+            pmax = 0.0 if not np.isfinite(pmax) else pmax
+            pmin = float(row.get("min_p_mw", 0.0)) if np.isfinite(row.get("min_p_mw", np.nan)) else 0.0
+            qmax = float(row.get("max_q_mvar", 0.0)) if np.isfinite(row.get("max_q_mvar", np.nan)) else 0.0
+            qmin = float(row.get("min_q_mvar", 0.0)) if np.isfinite(row.get("min_q_mvar", np.nan)) else 0.0
+            feats[i, FI.PG_MAX] += pmax
+            feats[i, FI.PG_MIN] += pmin
+            feats[i, FI.QG_MAX] += qmax
+            feats[i, FI.QG_MIN] += qmin
+            c1, c2 = costs.get((et, int(idx)), (0.0, 0.0))
+            w = max(pmax, 1e-6)
+            feats[i, FI.COST_C1] += w * c1
+            feats[i, FI.COST_C2] += w * c2
+            weight[i] += w
+            if task == "pf":
+                feats[i, FI.VM_SET] = float(row["vm_pu"]) - 1.0
+    has = weight > 0
+    feats[has, FI.COST_C1] /= weight[has]
+    feats[has, FI.COST_C2] /= weight[has]
+    if task != "opf":
+        feats[:, FI.COST_C1] = 0.0
+        feats[:, FI.COST_C2] = 0.0
+    feats[:, FI.IS_SLACK] = (bus_types == 2).astype(np.float32)
+    feats[:, FI.IS_PV] = (bus_types == 1).astype(np.float32)
 
 
 def _solved_probe(net: pp.pandapowerNet) -> pp.pandapowerNet:

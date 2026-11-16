@@ -58,6 +58,7 @@ class PhysicsLoss(nn.Module):
         lambda_power: float = 0.1,
         lambda_voltage: float = 0.01,
         lambda_branch: float = 0.01,
+        relative_power: bool = False,
     ):
         super().__init__()
         if contingencies is not None and contingencies.numel() > 0:
@@ -85,6 +86,7 @@ class PhysicsLoss(nn.Module):
         self.lambda_power = lambda_power
         self.lambda_voltage = lambda_voltage
         self.lambda_branch = lambda_branch
+        self.relative_power = relative_power
 
     # Back-compat names used elsewhere in the code base.
     @property
@@ -147,7 +149,13 @@ class PhysicsLoss(nn.Module):
             targets = targets.reshape(B, N, -1)
         p_calc, q_calc = self._bus_injections(v_complex, self._topology_index(topology_ids))
         p_ref, q_ref = self._net_injection_targets(targets, p_gen_pred, q_gen_pred)
-        return torch.mean((p_calc - p_ref) ** 2) + torch.mean((q_calc - q_ref) ** 2)
+        err = torch.mean((p_calc - p_ref) ** 2) + torch.mean((q_calc - q_ref) ** 2)
+        if self.relative_power:
+            # Mismatch relative to the size of the injections, so the term has the
+            # same scale on a 10 MVA feeder and a 4,000 MW transmission case.
+            scale = torch.mean(targets[..., 0] ** 2 + targets[..., 1] ** 2).detach()
+            err = err / (scale + 1e-6)
+        return err
 
     def voltage_limit_loss(self, vm_pred: Tensor) -> Tensor:
         vm_abs = vm_pred + 1.0

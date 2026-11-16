@@ -102,3 +102,32 @@ def test_exact_branch_flows_match_pandapower(case):
         ref = np.r_[ref, np.maximum(mag(net.res_trafo.p_hv_mw, net.res_trafo.q_hv_mvar),
                                     mag(net.res_trafo.p_lv_mw, net.res_trafo.q_lv_mvar))]
     np.testing.assert_allclose(s, ref, atol=1e-6)
+
+
+def _raw_feature_files():
+    return sorted(glob.glob(os.path.join(ROOT, "data", "raw", "*", "case*", "*_features_frac*.npy")))
+
+
+@pytest.mark.parametrize("path", _raw_feature_files())
+def test_generator_inputs_present(path):
+    """Every sample says where the slack and generator buses are and what they
+    can produce (F28): without this a bus-level model cannot fit OPF targets."""
+    from src.constants import FeatureIndices as FI
+
+    x = np.load(path)
+    if x.shape[2] < FI.NUM_FEATURES:
+        pytest.skip("dataset generated before generator inputs were added")
+    assert np.all(x[:, :, FI.IS_SLACK].sum(1) == 1), "exactly one slack bus per sample"
+    gen = (x[:, :, FI.IS_SLACK] + x[:, :, FI.IS_PV]) > 0
+    assert np.all(x[:, :, FI.PG_MAX][gen] > 0), "every generator bus has a positive P limit"
+    assert np.all(x[:, :, FI.PG_MAX][~gen] == 0), "load buses have no dispatchable capacity"
+    if "/opf/" in path.replace("\\", "/"):
+        assert np.all(x[:, :, FI.VM_SET] == 0), "OPF: voltage set-points are decisions, not inputs"
+        assert np.all(x[:, :, FI.COST_C1][gen] > 0), "OPF: generator buses carry their cost"
+
+
+def test_physics_weight_ramp():
+    from src.models.base import GridModel
+
+    m = GridModel(physics=True, physics_warmup_epochs=4)
+    assert m.physics_weight() == 1.0          # no trainer attached: full weight

@@ -69,7 +69,7 @@ def load_config(config_path):
         return yaml.safe_load(f)
 
 
-def build_model(config, num_nodes=None):
+def build_model(config, num_nodes=None, in_channels=None):
     """Instantiate a named preset (or ``GridModel`` for ablations) from the
     config. Every key under ``model`` and ``physics_loss`` is passed through,
     so physics weights, data loss, task and voltage limits actually reach the
@@ -88,6 +88,8 @@ def build_model(config, num_nodes=None):
     kwargs['task'] = config['data'].get('task', 'pf')
     if num_nodes is not None:
         kwargs['num_nodes'] = num_nodes
+    if in_channels is not None:          # the dataset decides the input width
+        kwargs['in_channels'] = in_channels
     return MODEL_REGISTRY[model_name](**kwargs)
 
 
@@ -128,7 +130,7 @@ def train_single_model(model_name, case_name, config, group_name):
     # 2. Model
     dm.setup('fit')
     num_nodes = int(dm.ybus_base.shape[0])
-    model = build_model(run_config, num_nodes=num_nodes)
+    model = build_model(run_config, num_nodes=num_nodes, in_channels=int(dm.meta.get('num_features', 11)))
 
     # 3. Outputs
     paths = RecorderPaths.for_run(PROJECT_ROOT, case_name, model_name, str(run_config['data'].get('task', 'pf')))

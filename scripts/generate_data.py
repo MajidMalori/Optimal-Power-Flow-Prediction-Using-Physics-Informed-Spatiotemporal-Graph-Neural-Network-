@@ -37,7 +37,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from src.constants import SYSTEM_PHYSICS  # noqa: E402
+from src.constants import SYSTEM_PHYSICS, FeatureIndices  # noqa: E402
 from src.processing.cases import branch_table, load_network  # noqa: E402
 from src.processing.features import compute_admittances, extract_sample  # noqa: E402
 from src.processing.labelers import get_labeler, new_stats  # noqa: E402
@@ -89,7 +89,7 @@ def run_job(task: str, case: str, frac: float, T: int, cfg: dict) -> dict:
     scen, net, origin = get_scenarios(case, frac, T, cfg, base_net)
 
     n_bus = len(net.bus)
-    feats = np.zeros((T, n_bus, 11), np.float32)
+    feats = np.zeros((T, n_bus, FeatureIndices.NUM_FEATURES), np.float32)
     targs = np.zeros((T, n_bus, 10), np.float32)
     btypes = np.zeros((T, n_bus), np.int32)
     valid = np.zeros(T, bool)
