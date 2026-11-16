@@ -11,7 +11,10 @@ For one case and task it
    **baselines** (flat start and per-bus training mean);
 4. reports mean +/- std and a 95 % confidence interval over seeds, plus a
    *skill score* ``1 - MAE / MAE(per-bus mean)`` (> 0 means better than the
-   trivial guess).
+   trivial guess);
+5. with ``--shift``, also scores every trained model on the unseen-topology
+   test set from ``scripts/generate_topology_shift.py`` (same scenarios,
+   topologies never seen in training).
 
 A difference between two models that is smaller than their confidence
 intervals is noise, not a result.
@@ -20,10 +23,11 @@ Usage:
     python scripts/quick_compare.py --task pf --case 33
     python scripts/quick_compare.py --task opf --case 33 --models PIGCN,MLP --seeds 0,1,2,3,4 --epochs 40
     python scripts/quick_compare.py --task pf --case 33 --overfit-only
+    python scripts/quick_compare.py --task pf --case 57 --models PIResnetGCLSTM,MLP --shift
     python scripts/quick_compare.py --task pf --case 57 --models PIGCN,DynamicGCN \
         --set physics_loss.physics_warmup_epochs=10 --tag warmup
 
-Outputs: reports/<task>/quick_compare/<case>/{runs.csv, summary.csv, overfit.csv}
+Outputs: reports/<task>/quick_compare/<case>/{runs.csv, summary.csv, overfit.csv[, shift_summary.csv]}
 """
 import argparse
 import copy
@@ -60,12 +64,25 @@ METRICS = ("mae_vm", "mae_va", "mae_pg", "mae_qg")
 _T95 = {1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571, 6: 2.447, 7: 2.365, 8: 2.306, 9: 2.262}
 
 
-def make_dm(config, case, model_name):
+SHIFT_DIR = "topology_shift"
+
+
+def make_dm(config, case, model_name, shift=False):
     seq = config["data"]["seq_len"] if uses_sequences(model_name, config) else 1
+    if shift:   # test-only dataset in data/prep/<task>/<case>/topology_shift
+        dm = PowerFlowDataModule(os.path.join(PROCESSED_DIR, config["data"]["task"], case), SHIFT_DIR,
+                                 batch_size=config["data"]["batch_size"], seq_len=seq, task=None,
+                                 align_seq_len=config["data"]["seq_len"])
+        dm.setup("test")
+        return dm
     dm = PowerFlowDataModule(PROCESSED_DIR, case, batch_size=config["data"]["batch_size"], seq_len=seq,
                              task=config["data"]["task"], align_seq_len=config["data"]["seq_len"])
     dm.setup(None)
     return dm
+
+
+def shift_available(config, case):
+    return os.path.exists(os.path.join(PROCESSED_DIR, config["data"]["task"], case, SHIFT_DIR, "normalization.json"))
 
 
 def run_config(config, case, model_name):
@@ -76,13 +93,15 @@ def run_config(config, case, model_name):
 
 
 # --------------------------------------------------------------- baselines
-def baselines(config, case):
-    """MAE of two trivial predictors on the common test samples."""
+def baselines(config, case, shift=False):
+    """MAE of two trivial predictors on the common test samples (or on the
+    unseen-topology set); the per-bus mean always comes from the training data."""
     task = config["data"]["task"]
     out_ch = 4 if task == "opf" else 2
     dm = make_dm(config, case, "StandardGCN")          # spatial, aligned to seq_len
     ytr = torch.cat([select_targets(b["targets"], task, out_ch) for b in dm.train_dataloader()])
-    yte = torch.cat([select_targets(b["targets"], task, out_ch) for b in dm.test_dataloader()])
+    test_dm = make_dm(config, case, "StandardGCN", shift=True) if shift else dm
+    yte = torch.cat([select_targets(b["targets"], task, out_ch) for b in test_dm.test_dataloader()])
     mean = ytr.mean(0, keepdim=True)
     flat = torch.zeros_like(yte)                       # |V| = 1 p.u. (stored as 0), angle 0, no dispatch
     rows = {}
@@ -120,7 +139,7 @@ def overfit_check(config, case, model_name, steps=500, lr=3e-3):
 
 
 # ------------------------------------------------------------ one training
-def train_once(config, case, model_name, seed, epochs, workdir):
+def train_once(config, case, model_name, seed, epochs, workdir, shift=False):
     cfg = run_config(config, case, model_name)
     L.seed_everything(seed, verbose=False)
     dm = make_dm(cfg, case, model_name)
@@ -138,6 +157,14 @@ def train_once(config, case, model_name, seed, epochs, workdir):
            "n_params": sum(p.numel() for p in model.parameters())}
     for k, v in res.items():
         row[k.replace("test_", "")] = float(v)
+    if shift:
+        # The best checkpoint is loaded now. Rebuild the physics terms from the
+        # unseen topologies' Ybus (the learned edge weights are kept).
+        sdm = make_dm(cfg, case, model_name, shift=True)
+        model._physics = None
+        res = trainer.test(model, dataloaders=sdm.test_dataloader(), verbose=False)[0]
+        for k, v in res.items():
+            row[k.replace("test_", "shift_")] = float(v)
     return row
 
 
@@ -149,6 +176,41 @@ def ci95(values):
     sd = v.std(ddof=1)
     half = _T95.get(n - 1, 1.96) * sd / math.sqrt(n)
     return float(v.mean()), float(sd), float(half)
+
+
+def summarise(runs, models, base, prefix, path, title):
+    """Mean +/- 95 % CI per model for the metrics with ``prefix``, skill against
+    the per-bus-mean baseline, printed and saved to ``path``."""
+    metric_cols = [c for c in METRICS if prefix + c in runs] + \
+                  [c for c in ("power_balance", "voltage_limit", "branch_capacity") if prefix + c in runs]
+    summary = []
+    for m in models:
+        sub = runs[runs.model == m]
+        row = {"model": m, "n_seeds": len(sub), "params": int(sub.n_params.iloc[0]) if len(sub) else 0}
+        for c in metric_cols:
+            mean, sd, half = ci95(sub[prefix + c])
+            row[c] = mean
+            row[f"{c}_sd"] = sd
+            row[f"{c}_ci95"] = half
+        for c in METRICS:
+            if c in row and c in base["baseline_mean"]:
+                row[f"skill_{c}"] = 1.0 - row[c] / base["baseline_mean"][c]
+        summary.append(row)
+    for name, b in base.items():
+        summary.append({"model": name, "n_seeds": 0, "params": 0, **b})
+    summary = pd.DataFrame(summary)
+    summary.to_csv(path, index=False)
+
+    print("\n" + title)
+    show = ["model", "params"]
+    for c in metric_cols:
+        summary[f"{c} (±CI)"] = summary.apply(
+            lambda r: f"{r[c]:.4f} ± {r[c + '_ci95']:.4f}" if pd.notna(r.get(c + "_ci95")) else
+            (f"{r[c]:.4f}" if pd.notna(r.get(c)) else "-"), axis=1)
+        show.append(f"{c} (±CI)")
+    show += [c for c in summary if c.startswith("skill_")]
+    print(summary[show].to_string(index=False, float_format=lambda v: f"{v:+.2f}"))
+    return summary
 
 
 def main():
@@ -164,6 +226,8 @@ def main():
     p.add_argument("--set", action="append", default=[], metavar="SECTION.KEY=VALUE",
                    help="Override a config value, e.g. --set physics_loss.physics_warmup_epochs=10 (repeatable)")
     p.add_argument("--tag", default="", help="Suffix for the output folder, to keep variants apart")
+    p.add_argument("--shift", action="store_true",
+                   help="Also test on unseen topologies (run scripts/generate_topology_shift.py first)")
     args = p.parse_args()
 
     case = args.case if args.case.startswith("case") else f"case{args.case}"
@@ -196,52 +260,39 @@ def main():
         if args.overfit_only:
             return
 
+    if args.shift and not shift_available(config, case):
+        sys.exit(f"No unseen-topology set for {args.task}/{case}: run "
+                 f"python scripts/generate_topology_shift.py --task {args.task} --case {case.replace('case', '')}")
     base, n_test = baselines(config, case)
     print(f"\n[2] Baselines on the common test set ({n_test} samples)")
     for name, row in base.items():
         print(f"  {name:14s} " + "  ".join(f"{k}={v:.4f}" for k, v in row.items()))
+    if args.shift:
+        base_shift, n_shift = baselines(config, case, shift=True)
+        print(f"    unseen topologies ({n_shift} samples)")
+        for name, row in base_shift.items():
+            print(f"  {name:14s} " + "  ".join(f"{k}={v:.4f}" for k, v in row.items()))
 
     print(f"\n[3] Training {len(models)} models x {len(seeds)} seeds, {args.epochs} epochs each")
     rows = []
     with tempfile.TemporaryDirectory() as work:
         for m in models:
             for s in seeds:
-                r = train_once(config, case, m, s, args.epochs, work)
+                r = train_once(config, case, m, s, args.epochs, work, shift=args.shift)
                 rows.append(r)
                 print(f"  {m:15s} seed {s}: mae_vm={r.get('mae_vm', float('nan')):.4f} "
                       f"mae_va={r.get('mae_va', float('nan')):.4f} power_balance={r.get('power_balance', float('nan')):.2e} "
-                      f"({r['train_s']}s)")
+                      + (f"| unseen topologies: mae_vm={r.get('shift_mae_vm', float('nan')):.4f} "
+                         f"mae_va={r.get('shift_mae_va', float('nan')):.4f} " if args.shift else "")
+                      + f"({r['train_s']}s)")
     runs = pd.DataFrame(rows)
     runs.to_csv(os.path.join(out_dir, "runs.csv"), index=False)
 
-    metric_cols = [c for c in METRICS if c in runs] + [c for c in ("power_balance", "voltage_limit", "branch_capacity") if c in runs]
-    summary = []
-    for m in models:
-        sub = runs[runs.model == m]
-        row = {"model": m, "n_seeds": len(sub), "params": int(sub.n_params.iloc[0]) if len(sub) else 0}
-        for c in metric_cols:
-            mean, sd, half = ci95(sub[c])
-            row[c] = mean
-            row[f"{c}_sd"] = sd
-            row[f"{c}_ci95"] = half
-        for c in METRICS:
-            if c in runs and c in base["baseline_mean"]:
-                row[f"skill_{c}"] = 1.0 - row[c] / base["baseline_mean"][c]
-        summary.append(row)
-    for name, b in base.items():
-        summary.append({"model": name, "n_seeds": 0, "params": 0, **b})
-    summary = pd.DataFrame(summary)
-    summary.to_csv(os.path.join(out_dir, "summary.csv"), index=False)
-
-    print("\n[4] Summary: mean +/- 95% CI over seeds; skill > 0 means better than the per-bus mean")
-    show = ["model", "params"]
-    for c in metric_cols:
-        summary[f"{c} (±CI)"] = summary.apply(
-            lambda r: f"{r[c]:.4f} ± {r[c + '_ci95']:.4f}" if pd.notna(r.get(c + "_ci95")) else
-            (f"{r[c]:.4f}" if pd.notna(r.get(c)) else "-"), axis=1)
-        show.append(f"{c} (±CI)")
-    show += [c for c in summary if c.startswith("skill_")]
-    print(summary[show].to_string(index=False, float_format=lambda v: f"{v:+.2f}"))
+    summarise(runs, models, base, "", os.path.join(out_dir, "summary.csv"),
+              "[4] Summary: mean +/- 95% CI over seeds; skill > 0 means better than the per-bus mean")
+    if args.shift:
+        summarise(runs, models, base_shift, "shift_", os.path.join(out_dir, "shift_summary.csv"),
+                  "[5] Unseen topologies: same models, test steps solved on topologies absent from training")
     print(f"\nSaved to {os.path.relpath(out_dir, PROJECT_ROOT)}")
 
 
