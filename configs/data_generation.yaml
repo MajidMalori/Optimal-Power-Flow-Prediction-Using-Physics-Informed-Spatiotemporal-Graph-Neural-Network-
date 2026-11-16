@@ -1,4 +1,12 @@
+# Task: which solver labels the scenarios.
+#   pf  - AC power flow (Newton-Raphson)             -> data/raw/pf/<case>
+#   opf - AC optimal power flow (interior point)      -> data/raw/opf/<case>
+# Both tasks label the same cached scenarios (data/scenarios/<case>), which is
+# what the hybrid experiments rely on. Override on the CLI with --task.
+task: "pf"
+
 # Directories
+scenario_dir: "data/scenarios"
 output_dir: "data/raw"
 reports_dir: "reports/data/raw"
 
@@ -8,7 +16,7 @@ test_cases:
   - case33
   - case57
   - case118
-time_steps: 10008
+time_steps: 2880              # 120 days of hourly steps per renewable fraction
 renewable_fractions_to_run: [0.0, 0.2, 0.4, 0.6, 0.8, 1.0]
 
 # Network Dynamics
@@ -16,7 +24,29 @@ configuration_rate: 0.10        # Probability of a switching event (rerouting) p
 pmu_coverage: 0.3
 hours_per_day: 24
 
-# Sensor Noise (Zero-mean Gaussian std)
+# Reject labels that break voltage limits or have a branch angle difference
+# above 45 deg (previously they were only flagged and kept).
+strict_limits: true
+
+# Per-task settings
+tasks:
+  pf:
+    redispatch: "proportional"   # scale generator set-points with net demand ("none" = original fixed set-points)
+    features:
+      include_pmu: true        # noisy |V|, theta at PMU buses as inputs
+      include_slack: true      # measured slack-bus injection as input
+      include_dispatch: true   # measured generator / renewable output as input
+  opf:
+    features:
+      include_pmu: false       # no pre-dispatch voltage measurement in an OPF setting
+      include_slack: false     # slack and generator dispatch are decision variables
+      include_dispatch: false  # renewables enter as *available* power (forecast)
+    solver_kwargs:
+      init: "flat"
+      calculate_voltage_angles: true
+
+# Sensor Noise (zero-mean Gaussian std): multiplicative on P/Q and |V|,
+# additive on angles (rad)
 voltage_error_std: 0.005
 power_error_std: 0.01
 angle_error_std: 0.02

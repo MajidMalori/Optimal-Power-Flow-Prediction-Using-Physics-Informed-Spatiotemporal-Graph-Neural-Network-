@@ -33,6 +33,7 @@ venv/
 
 # ── Data Files (regenerated via 'make mainTest' and 'make preTest') ─────────
 data/raw/
+data/scenarios/
 data/prep/
 *.npy
 *.pt
@@ -43,6 +44,7 @@ data/prep/
 *.json
 *.jsonl
 !configs/*.json
+!src/processing/networks/*.json
 
 # ── Training Artifacts (regenerated via 'make trainTest') ───────────────────
 wandb_logs/

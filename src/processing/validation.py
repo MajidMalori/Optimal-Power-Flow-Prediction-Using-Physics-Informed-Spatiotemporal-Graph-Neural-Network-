@@ -67,6 +67,12 @@ def validate_power_flow_outputs(net: pp.pandapowerNet, _convergence_stats: dict,
     v_min, v_max = physics['v_min'], physics['v_max']
         
     if np.any(vm_pu < v_min) or np.any(vm_pu > v_max): flags['voltage_violation'] = True
+    # Strict mode (used for the revised datasets): a label that breaks the
+    # operating limits is rejected instead of only being flagged, so every
+    # stored sample is an admissible operating point (Reviewer 1, comment 3).
+    strict = bool((_config or {}).get('strict_limits', False))
+    if strict and flags['voltage_violation']:
+        return False, "Voltage limit violation (strict)", flags
     
     va_rad = np.deg2rad(net.res_bus.va_degree.values)
     if not net.line.empty:
@@ -74,6 +80,8 @@ def validate_power_flow_outputs(net: pp.pandapowerNet, _convergence_stats: dict,
         diffs = np.abs(va_rad[active.from_bus.values.astype(int)] - va_rad[active.to_bus.values.astype(int)])
         if np.max(diffs) > ANGLE_GARBAGE_THRESHOLD: return False, "Angle difference > 90 deg (garbage)", flags
         if np.max(diffs) > ANGLE_WARNING_THRESHOLD: flags['angle_violation'] = True
+        if strict and flags['angle_violation']:
+            return False, "Branch angle difference > 45 deg (strict)", flags
     
     if not net.res_ext_grid.empty:
         slack_p = net.res_ext_grid.p_mw.values
