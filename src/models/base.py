@@ -18,6 +18,10 @@ switch             options
                    grid to each bus (a "virtual node"). A bus k hops from the
                    slack otherwise needs k layers to see the voltage
                    reference; with it, every bus sees the whole grid at once.
+``edge_weights``   ``none`` (every line counts the same) or ``admittance``
+                   (each line weighted by its series admittance |y_ij|,
+                   scaled to mean 1, so electrically strong lines carry more
+                   of the message, as they carry more of the power)
 ``physics``        add the physics-informed penalties to the training loss
 ``task``           ``pf`` (predict |V|, theta) or ``opf`` (|V|, theta, Pg, Qg)
 =================  ========================================================
@@ -76,6 +80,7 @@ class GridModel(L.LightningModule):
         temporal: str = "none",
         temporal_hidden: int | None = None,
         global_context: bool = False,
+        edge_weights: str = "none",
         physics: bool = False,
         lambda_power_balance: float = 0.1,
         lambda_voltage_limit: float = 0.01,
@@ -113,6 +118,13 @@ class GridModel(L.LightningModule):
         assert graph in {"dynamic", "static"}, graph
         assert temporal in {"none", "lstm", "gru"}, temporal
         assert data_loss in {"mse", "l1"}, data_loss
+        assert edge_weights in {"none", "admittance"}, edge_weights
+        if edge_weights == "admittance":
+            if num_nodes is None:
+                raise ValueError("edge_weights='admittance' needs num_nodes")
+            # |y_ij| per bus pair, filled from the data's Ybus stack on the first
+            # batch and saved with the checkpoint.
+            self.register_buffer("edge_w", torch.zeros(num_nodes, num_nodes))
 
         mask = torch.ones(in_channels)
         if input_mask is not None:
@@ -185,9 +197,10 @@ class GridModel(L.LightningModule):
         if hp.encoder in ("gcn", "resgcn"):
             h = x.reshape(B * T * N, F)
             ei = self._merged_edges(edges, B, T, N, x.device)
+            ew = self._edge_weight(ei, N)
             use_global = bool(hp.get("global_context", False)) and hasattr(self, "global_mlps")
             for i, conv in enumerate(self.convs):
-                h = torch.relu(conv(h, ei)) if hp.encoder == "gcn" else conv(h, ei)
+                h = torch.relu(conv(h, ei, ew)) if hp.encoder == "gcn" else conv(h, ei, ew)
                 if use_global:
                     g = h.reshape(B * T, N, -1)
                     g = g + self.global_mlps[i](g.mean(dim=1, keepdim=True))
@@ -196,6 +209,25 @@ class GridModel(L.LightningModule):
         if hp.encoder == "mlp":
             return self.node_mlp(x)
         return self.global_mlp(x.reshape(B * T, N * F)).reshape(B, T, N, -1)
+
+    def _edge_weight(self, ei, N):
+        if self.hparams.get("edge_weights", "none") != "admittance":
+            return None
+        if not bool(self.edge_w.any()):
+            raise RuntimeError("edge weights not initialised: call _ensure_graph_buffers(batch) first")
+        return self.edge_w[ei[0] % N, ei[1] % N]
+
+    @staticmethod
+    def admittance_weights(ybus_stack: torch.Tensor) -> torch.Tensor:
+        """|y_ij| of the connection between buses i and j, taken over all
+        topologies (switching only removes or adds a line, it does not change
+        its impedance), scaled so the mean over connected pairs is 1."""
+        y = torch.abs(ybus_stack if ybus_stack.dim() == 3 else ybus_stack.unsqueeze(0)).amax(0).float()
+        y.fill_diagonal_(0)
+        on = y > 1e-6
+        if on.any():
+            y = y / y[on].mean()
+        return y
 
     def forward(self, x, edges=None):
         if x.dim() == 3:
@@ -230,6 +262,8 @@ class GridModel(L.LightningModule):
             )
         if self._static_edges is None:
             self._static_edges = edge_index_from_ybus(batch["ybus"])
+        if hasattr(self, "edge_w") and not bool(self.edge_w.any()):
+            self.edge_w.copy_(self.admittance_weights(self._physics.ybus_stack).to(self.edge_w.device))
 
     def _shared_step(self, batch, stage):
         self._ensure_graph_buffers(batch)

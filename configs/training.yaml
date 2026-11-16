@@ -19,6 +19,7 @@ model:
   data_loss: "mse"      # mse | l1  (the manuscript must state the one used)
   weight_decay: 0.0
   global_context: false # GCN encoders: add a whole-grid summary to every bus after each layer
+  edge_weights: "none"  # none | admittance (weight each line by |y_ij| in message passing)
 
 # Ablation overrides, applied on top of the named model's preset. Use with
 # model.name "GridModel" (or any preset) to switch one component at a time:

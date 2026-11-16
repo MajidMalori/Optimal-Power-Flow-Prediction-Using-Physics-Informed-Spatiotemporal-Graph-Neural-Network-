@@ -181,3 +181,28 @@ def test_global_context_reaches_every_bus():
         with torch.no_grad():
             d = (m(x, [ei]) - m(x2, [ei]))[0, 0].abs().sum()
         assert bool(d > 1e-6) == expect_change, (ctx, float(d))
+
+
+def test_admittance_edge_weights():
+    """Edge weights are |y_ij| scaled to mean 1 and change the model output."""
+    import torch
+    from src.models.base import GridModel
+
+    y = torch.zeros(2, 3, 3, dtype=torch.complex128)
+    y[0, 0, 1] = y[0, 1, 0] = -10j            # strong line 0-1
+    y[1, 1, 2] = y[1, 2, 1] = -2j             # weak line 1-2, only in topology 1
+    w = GridModel.admittance_weights(y)
+    assert torch.allclose(w[0, 1], torch.tensor(10 / 6.0)) and torch.allclose(w[1, 2], torch.tensor(2 / 6.0))
+    assert w[0, 2] == 0 and w.diagonal().abs().sum() == 0
+
+    ei = torch.tensor([[0, 1, 1, 2], [1, 0, 2, 1]])
+    x = torch.randn(1, 3, 4)
+    outs = []
+    for mode in ("none", "admittance"):
+        torch.manual_seed(0)
+        m = GridModel(in_channels=4, hidden=8, num_layers=2, edge_weights=mode, num_nodes=3).eval()
+        if mode == "admittance":
+            m.edge_w.copy_(w)
+        with torch.no_grad():
+            outs.append(m(x, [ei]))
+    assert not torch.allclose(outs[0], outs[1])
