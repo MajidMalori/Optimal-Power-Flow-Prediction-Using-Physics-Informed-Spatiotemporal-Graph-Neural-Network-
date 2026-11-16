@@ -14,6 +14,10 @@ switch             options
 ``graph``          ``dynamic`` (graph of the current topology) or ``static``
                    (base topology for every sample)
 ``temporal``       ``none``, ``lstm``, ``gru``
+``global_context`` after every GCN layer, add a learned summary of the whole
+                   grid to each bus (a "virtual node"). A bus k hops from the
+                   slack otherwise needs k layers to see the voltage
+                   reference; with it, every bus sees the whole grid at once.
 ``physics``        add the physics-informed penalties to the training loss
 ``task``           ``pf`` (predict |V|, theta) or ``opf`` (|V|, theta, Pg, Qg)
 =================  ========================================================
@@ -71,6 +75,7 @@ class GridModel(L.LightningModule):
         graph: str = "dynamic",
         temporal: str = "none",
         temporal_hidden: int | None = None,
+        global_context: bool = False,
         physics: bool = False,
         lambda_power_balance: float = 0.1,
         lambda_voltage_limit: float = 0.01,
@@ -137,6 +142,11 @@ class GridModel(L.LightningModule):
             layers += [nn.Linear(d, num_nodes * hidden), nn.ReLU()]
             self.global_mlp = nn.Sequential(*layers)
 
+        if global_context and encoder in ("gcn", "resgcn"):
+            self.global_mlps = nn.ModuleList([nn.Sequential(nn.Linear(hidden, hidden), nn.ReLU(),
+                                                            nn.Linear(hidden, hidden))
+                                              for _ in range(num_layers)])
+
         th = temporal_hidden or hidden
         if temporal == "lstm":
             self.rnn = nn.LSTM(hidden, th, batch_first=True)
@@ -175,8 +185,13 @@ class GridModel(L.LightningModule):
         if hp.encoder in ("gcn", "resgcn"):
             h = x.reshape(B * T * N, F)
             ei = self._merged_edges(edges, B, T, N, x.device)
-            for conv in self.convs:
+            use_global = bool(hp.get("global_context", False)) and hasattr(self, "global_mlps")
+            for i, conv in enumerate(self.convs):
                 h = torch.relu(conv(h, ei)) if hp.encoder == "gcn" else conv(h, ei)
+                if use_global:
+                    g = h.reshape(B * T, N, -1)
+                    g = g + self.global_mlps[i](g.mean(dim=1, keepdim=True))
+                    h = g.reshape(B * T * N, -1)
             return h.reshape(B, T, N, -1)
         if hp.encoder == "mlp":
             return self.node_mlp(x)

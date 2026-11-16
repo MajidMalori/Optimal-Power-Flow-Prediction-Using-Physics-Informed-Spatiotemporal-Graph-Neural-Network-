@@ -160,3 +160,24 @@ def test_input_mask_hides_features(dummy_data):
     a = m(x, dummy_data["edge_index"])
     b = m(x2, dummy_data["edge_index"])
     assert torch.allclose(a, b)
+
+
+def test_global_context_reaches_every_bus():
+    """With one GCN layer a bus only sees its neighbours; with the whole-grid
+    context it must react to a change at the far end of a path graph."""
+    import torch
+    from src.models.base import GridModel
+
+    N, F = 12, 5
+    src = torch.arange(N - 1)
+    ei = torch.cat([torch.stack([src, src + 1]), torch.stack([src + 1, src])], dim=1)
+    torch.manual_seed(0)
+    x = torch.randn(1, N, F)
+    x2 = x.clone()
+    x2[0, -1] += 5.0                                    # change only the last bus
+    for ctx, expect_change in ((False, False), (True, True)):
+        torch.manual_seed(0)
+        m = GridModel(in_channels=F, hidden=16, num_layers=1, encoder="gcn", global_context=ctx).eval()
+        with torch.no_grad():
+            d = (m(x, [ei]) - m(x2, [ei]))[0, 0].abs().sum()
+        assert bool(d > 1e-6) == expect_change, (ctx, float(d))

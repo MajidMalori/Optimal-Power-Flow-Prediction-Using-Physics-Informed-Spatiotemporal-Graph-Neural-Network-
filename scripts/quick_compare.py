@@ -134,7 +134,8 @@ def train_once(config, case, model_name, seed, epochs, workdir):
     trainer.fit(model, datamodule=dm)
     res = trainer.test(model, datamodule=dm, ckpt_path="best", verbose=False)[0]
     row = {"model": model_name, "seed": seed, "epochs_run": trainer.current_epoch,
-           "train_s": round(time.time() - t0, 1)}
+           "train_s": round(time.time() - t0, 1),
+           "n_params": sum(p.numel() for p in model.parameters())}
     for k, v in res.items():
         row[k.replace("test_", "")] = float(v)
     return row
@@ -217,7 +218,7 @@ def main():
     summary = []
     for m in models:
         sub = runs[runs.model == m]
-        row = {"model": m, "n_seeds": len(sub)}
+        row = {"model": m, "n_seeds": len(sub), "params": int(sub.n_params.iloc[0]) if len(sub) else 0}
         for c in metric_cols:
             mean, sd, half = ci95(sub[c])
             row[c] = mean
@@ -228,12 +229,12 @@ def main():
                 row[f"skill_{c}"] = 1.0 - row[c] / base["baseline_mean"][c]
         summary.append(row)
     for name, b in base.items():
-        summary.append({"model": name, "n_seeds": 0, **b})
+        summary.append({"model": name, "n_seeds": 0, "params": 0, **b})
     summary = pd.DataFrame(summary)
     summary.to_csv(os.path.join(out_dir, "summary.csv"), index=False)
 
     print("\n[4] Summary: mean +/- 95% CI over seeds; skill > 0 means better than the per-bus mean")
-    show = ["model"]
+    show = ["model", "params"]
     for c in metric_cols:
         summary[f"{c} (±CI)"] = summary.apply(
             lambda r: f"{r[c]:.4f} ± {r[c + '_ci95']:.4f}" if pd.notna(r.get(c + "_ci95")) else
