@@ -209,12 +209,13 @@ def dispatch_of(net, res: bool = True) -> dict:
     return out
 
 
-def repair(net, point: dict, max_iter: int) -> dict:
+def repair(net, point: dict, max_iter: int, start: dict | None = None) -> dict:
     """Use the predicted dispatch and voltages as set-points of one NR power
     flow and check the result against the OPF constraints. The predicted
     injection of a bus goes to its conventional units first (within their P
     limits) and the rest to its renewables (within availability); the slack
-    absorbs the mismatch."""
+    absorbs the mismatch. ``start`` (``vm``, ``va_rad``) initialises the
+    power flow; without it pandapower's default start is used."""
     m = copy.deepcopy(net)
     t0 = time.perf_counter()
     pg = point["pg_mw"]
@@ -233,12 +234,15 @@ def repair(net, point: dict, max_iter: int) -> dict:
         m.gen["vm_pu"] = point["vm"][m.gen.bus.values]
     m.ext_grid["vm_pu"] = point["vm"][m.ext_grid.bus.values]
     try:
-        pp.runpp(m, algorithm="nr", calculate_voltage_angles=True, max_iteration=max_iter, numba=True)
+        init = {} if start is None else dict(init="auto", init_vm_pu=start["vm"],
+                                                init_va_degree=np.rad2deg(start["va_rad"]))
+        pp.runpp(m, algorithm="nr", calculate_voltage_angles=True, max_iteration=max_iter, numba=True, **init)
         ok = bool(m.converged)
     except Exception:
         ok = False
     dt = (time.perf_counter() - t0) * 1e3
-    row = {"converged": ok, "time_ms": dt}
+    row = {"converged": ok, "time_ms": dt,
+           "iterations": int(m._ppc.get("iterations", -1)) if ok and getattr(m, "_ppc", None) else -1}
     if not ok:
         return row
     vm = m.res_bus.vm_pu.values
