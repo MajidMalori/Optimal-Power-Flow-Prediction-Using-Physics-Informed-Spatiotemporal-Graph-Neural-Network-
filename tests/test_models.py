@@ -244,3 +244,9 @@ def test_bus_embedding_and_jumping_knowledge():
         with torch.no_grad():
             m.bus_embedding.weight.add_(1.0)
         assert not torch.allclose(out, m(x, [ei, ei]))
+    # The MLP encoders ignore both switches: same parameter count as without them.
+    for enc in ("mlp", "mlp_global"):
+        on = GridModel(in_channels=4, hidden=8, num_layers=2, encoder=enc, graph="static", num_nodes=3,
+                       node_embedding=3, jk=True)
+        off = GridModel(in_channels=4, hidden=8, num_layers=2, encoder=enc, graph="static", num_nodes=3)
+        assert sum(p.numel() for p in on.parameters()) == sum(p.numel() for p in off.parameters())

@@ -25,6 +25,9 @@ switch             options
 ``node_embedding`` size of a learned vector per bus appended to its inputs
                    (0 = off). Gives the graph model what a whole-grid MLP has
                    implicitly: knowing *which* bus it is predicting for.
+                   Only used by the graph encoders (gcn / resgcn): a
+                   whole-grid MLP already has separate weights for every
+                   bus, and the extra input only added parameters to it.
 ``jk``             "jumping knowledge": the output head sees the inputs and
                    every layer's output, not only the last layer
 ``target_norm``    ``none`` or ``per_bus``: the head predicts each output as a
@@ -148,6 +151,8 @@ class GridModel(L.LightningModule):
             # |y_ij| per bus pair, filled from the data's Ybus stack on the first
             # batch and saved with the checkpoint.
             self.register_buffer("edge_w", torch.zeros(num_nodes, num_nodes))
+        if encoder not in ("gcn", "resgcn"):
+            node_embedding = 0
         if node_embedding:
             if num_nodes is None:
                 raise ValueError("node_embedding needs num_nodes")
