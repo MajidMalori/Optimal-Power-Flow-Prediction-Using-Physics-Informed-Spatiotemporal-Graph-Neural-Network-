@@ -410,6 +410,7 @@ def main():
         sys.exit("No test step could be rebuilt.")
     df = pd.DataFrame(rows)
     summary = summarise(df, args.task)
+    summary["infer_ms"] = summary.model.map({n: o["infer_ms"] for n, (_, o) in preds.items()})
     out_dir = args.out or os.path.join(ROOT, "reports", args.task, "warmstart", case)
     os.makedirs(out_dir, exist_ok=True)
     df.to_csv(os.path.join(out_dir, "samples.csv"), index=False)

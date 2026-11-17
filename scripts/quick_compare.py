@@ -27,9 +27,11 @@ Usage:
     python scripts/quick_compare.py --task pf --case 57 --models PIGCN,DynamicGCN \
         --set physics_loss.physics_warmup_epochs=10 --tag warmup
 
-Outputs: reports/<task>/quick_compare/<case>/{runs.csv, summary.csv, overfit.csv[, shift_summary.csv]}
+Outputs: reports/<task>/quick_compare/<case>/{runs.csv, summary.csv, overfit.csv[, shift_summary.csv]};
+with --keep-ckpt the best checkpoints stay in checkpoints/<task>/qc_<case>[_<tag>]/s<seed>/<model>_<case>/.
 """
 import argparse
+import contextlib
 import copy
 import math
 import os
@@ -146,7 +148,9 @@ def train_once(config, case, model_name, seed, epochs, workdir, shift=False):
     L.seed_everything(seed, verbose=False)
     dm = make_dm(cfg, case, model_name)
     model = build_model(cfg, num_nodes=int(dm.ybus_base.shape[0]), in_channels=int(dm.meta.get("num_features", 11)))
-    ckpt = ModelCheckpoint(dirpath=os.path.join(workdir, f"{model_name}_s{seed}"), monitor="val_data_loss",
+    # <workdir>/s<seed>/<model>_<case>/: the layout benchmark_warmstart.py,
+    # evaluate.py and analyze_uncertainty.py search (--ckpt-root .../s<seed>).
+    ckpt = ModelCheckpoint(dirpath=os.path.join(workdir, f"s{seed}", f"{model_name}_{case}"), monitor="val_data_loss",
                            mode="min", save_top_k=1)
     trainer = L.Trainer(max_epochs=epochs, logger=False, callbacks=[ckpt], enable_progress_bar=False,
                         enable_model_summary=False, num_sanity_val_steps=0, accelerator="auto", devices=1,
@@ -156,7 +160,8 @@ def train_once(config, case, model_name, seed, epochs, workdir, shift=False):
     res = trainer.test(model, datamodule=dm, ckpt_path="best", verbose=False)[0]
     row = {"model": model_name, "seed": seed, "epochs_run": trainer.current_epoch,
            "train_s": round(time.time() - t0, 1),
-           "n_params": sum(p.numel() for p in model.parameters())}
+           "n_params": sum(p.numel() for p in model.parameters()),
+           "ckpt": ckpt.best_model_path}
     for k, v in res.items():
         row[k.replace("test_", "")] = float(v)
     if shift:
@@ -189,6 +194,7 @@ def summarise(runs, models, base, prefix, path, title):
     for m in models:
         sub = runs[runs.model == m]
         row = {"model": m, "n_seeds": len(sub), "params": int(sub.n_params.iloc[0]) if len(sub) else 0}
+        row["train_s"] = float(sub.train_s.mean()) if len(sub) else float("nan")
         for c in metric_cols:
             mean, sd, half = ci95(sub[prefix + c])
             row[c] = mean
@@ -228,6 +234,8 @@ def main():
     p.add_argument("--set", action="append", default=[], metavar="SECTION.KEY=VALUE",
                    help="Override a config value, e.g. --set physics_loss.physics_warmup_epochs=10 (repeatable)")
     p.add_argument("--tag", default="", help="Suffix for the output folder, to keep variants apart")
+    p.add_argument("--keep-ckpt", action="store_true",
+                   help="Keep the best checkpoint of every model and seed under checkpoints/<task>/qc_<case>[_<tag>]/s<seed>/")
     p.add_argument("--shift", action="store_true",
                    help="Also test on unseen topologies (run scripts/generate_topology_shift.py first)")
     args = p.parse_args()
@@ -277,7 +285,9 @@ def main():
 
     print(f"\n[3] Training {len(models)} models x {len(seeds)} seeds, {args.epochs} epochs each")
     rows = []
-    with tempfile.TemporaryDirectory() as work:
+    keep_dir = os.path.join(PROJECT_ROOT, "checkpoints", args.task,
+                            "qc_" + case + (f"_{args.tag}" if args.tag else "")) if args.keep_ckpt else None
+    with (contextlib.nullcontext(keep_dir) if keep_dir else tempfile.TemporaryDirectory()) as work:
         for m in models:
             for s in seeds:
                 r = train_once(config, case, m, s, args.epochs, work, shift=args.shift)
@@ -288,6 +298,8 @@ def main():
                          f"mae_va={r.get('shift_mae_va', float('nan')):.4f} " if args.shift else "")
                       + f"({r['train_s']}s)")
     runs = pd.DataFrame(rows)
+    if not keep_dir:
+        runs = runs.drop(columns=["ckpt"])   # the temporary folder is gone
     runs.to_csv(os.path.join(out_dir, "runs.csv"), index=False)
 
     summarise(runs, models, base, "", os.path.join(out_dir, "summary.csv"),
