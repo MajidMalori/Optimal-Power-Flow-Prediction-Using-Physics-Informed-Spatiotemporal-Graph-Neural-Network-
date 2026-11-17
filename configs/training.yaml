@@ -18,11 +18,11 @@ model:
   lr_factor: 0.5
   data_loss: "mse"      # mse | l1  (the manuscript must state the one used)
   weight_decay: 0.0
-  global_context: false # GCN encoders: add a whole-grid summary to every bus after each layer
-  edge_weights: "none"  # none | admittance (weight each line by |y_ij| in message passing)
-  target_norm: "none"   # none | per_bus (predict deviations from each bus's training mean, scaled by its std)
-  node_embedding: 0     # size of a learned per-bus vector appended to the inputs (0 = off)
-  jk: false             # output head sees inputs and every layer's output (jumping knowledge)
+  global_context: true  # GCN encoders: add a whole-grid summary to every bus after each layer
+  edge_weights: "admittance"  # none | admittance (weight each line by |y_ij| in message passing)
+  target_norm: "per_bus"   # none | per_bus (predict deviations from each bus's training mean, scaled by its std)
+  node_embedding: 16    # size of a learned per-bus vector appended to the inputs (0 = off)
+  jk: true              # output head sees inputs and every layer's output (jumping knowledge)
 
 # Ablation overrides, applied on top of the named model's preset. Use with
 # model.name "GridModel" (or any preset) to switch one component at a time:
@@ -43,7 +43,7 @@ physics_loss:
 
 trainer:
   seed: 42
-  max_epochs: 50
+  max_epochs: 100
   accelerator: "auto"
   devices: "auto"
   log_every_n_steps: 10
