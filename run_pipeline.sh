@@ -13,7 +13,7 @@ DO_CASE_118=true
 # Configurations
 TASK=pf                    # pf or opf: data, checkpoints and reports go under <task>/
 SAMPLES=2880               # time steps per renewable fraction (configs/data_generation.yaml)
-EPOCHS=200
+EPOCHS=30
 MODELS="all"
 # Environment variables to keep things clean
 export WANDB_SILENT=true

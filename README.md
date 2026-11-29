@@ -397,7 +397,7 @@ python scripts/plot_opf_defense.py --task pf --case 33
 | `num_layers` | `4` | GCN layers or Residual blocks |
 | `global_context` / `edge_weights` / `jk` | `true` / `"admittance"` / `true` | GCN architectural enhancements |
 | `node_embedding` / `target_norm` | `16` / `"per_bus"` | Per-bus embeddings and standardized per-bus targets |
-| `learning_rate` / `max_epochs` | `0.001` / `100` | Adam LR and default max epochs |
+| `learning_rate` / `max_epochs` | `0.001` / `30` | Adam LR and uniform max epochs across all cases |
 | `early_stopping.monitor` | `"val_data_loss"` | Fair data-only model selection criterion |
 | `lambda_power_balance` / `lambda_voltage_limit` / `lambda_branch_capacity` | `0.1` / `0.01` / `0.01` | Physics penalty weights |
 
