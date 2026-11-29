@@ -227,6 +227,7 @@ def main():
     parser.add_argument("--epochs", type=int, default=None, help="Override training max epochs")
     parser.add_argument("--offline", action="store_true", help="Force W&B offline mode (fast, sync later)")
     parser.add_argument("--no-plots", action="store_true", help="Skip training figures (CSV metrics are still written)")
+    parser.add_argument("--keep-existing", action="store_true", help="Keep existing model reports under reports/<task>/training/<case> and merge into summary")
     parser.add_argument("--online", action="store_true", help="Force W&B online mode (live cloud sync)")
     args = parser.parse_args()
 
@@ -279,9 +280,9 @@ def main():
 
     import shutil
     for case_name in cases:
-        # Clear out old training reports for this case
+        # Clear out old training reports for this case unless --keep-existing
         report_dir = os.path.join(PROJECT_ROOT, "reports", task, "training", case_name)
-        if os.path.exists(report_dir):
+        if os.path.exists(report_dir) and not args.keep_existing:
             shutil.rmtree(report_dir)
             
         for model_name in models_to_train:
@@ -301,9 +302,18 @@ def main():
         case_dir = os.path.join(PROJECT_ROOT, "reports", task, "training", case_name)
         summary_dir = os.path.join(case_dir, "summary")
         os.makedirs(summary_dir, exist_ok=True)
+        summary_models = list(models_to_train)
+        if args.keep_existing and os.path.isdir(case_dir):
+            known_order = ["StandardGCN", "DynamicGCN", "PIGCN", "PIGCLSTM", "PIGCGRU",
+                           "PIResnetGCLSTM", "PIResnetGCGRU", "MLP", "PIMLP", "NodeMLP"]
+            present = {
+                d for d in os.listdir(case_dir)
+                if d not in ("summary", "csv") and os.path.isfile(os.path.join(case_dir, d, "csv", "test_metrics.csv"))
+            }
+            summary_models = [m for m in known_order if m in present] + sorted(present - set(known_order))
         per_model_metrics = {}
         per_model_tests = {}
-        for model_name in models_to_train:
+        for model_name in summary_models:
             run_paths = RecorderPaths.for_run(PROJECT_ROOT, case_name, model_name, task)
             per_model_metrics[model_name] = os.path.join(run_paths.csv_dir, "metrics_epoch.csv")
             per_model_tests[model_name] = os.path.join(run_paths.csv_dir, "test_metrics.csv")

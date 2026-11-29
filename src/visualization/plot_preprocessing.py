@@ -53,16 +53,22 @@ def plot_feature_distribution(case_dir: str, case_name: str, output_path: str) -
     flat = all_data.reshape(-1, n_features)
 
     vm_idx = FeatureIndices.VM
-    has_degree = n_features > 10
-    cont_count = n_features - 1 if has_degree else n_features
+    deg_idx = FeatureIndices.DEGREE
+    has_degree = n_features > deg_idx
 
-    # Build box data for continuous features, filtering masked vm buses
+    # Build box data for continuous features (exclude degree by index; skip all-masked features)
     cont_data = []
     cont_names = []
-    for i in range(cont_count):
+    vm_plot_pos = None
+    for i in range(n_features):
+        if has_degree and i == deg_idx:
+            continue
         col = flat[:, i]
         if i == vm_idx:
             col = col[col > -0.9]  # exclude unobserved buses
+            if len(col) == 0:
+                continue  # OPF mode masks pre-solve PMU voltages
+            vm_plot_pos = len(cont_data) + 1
         cont_data.append(col)
         cont_names.append(names[i])
 
@@ -76,7 +82,7 @@ def plot_feature_distribution(case_dir: str, case_name: str, output_path: str) -
     # Continuous features box plot
     bp = ax_cont.boxplot(cont_data, tick_labels=cont_names, patch_artist=True, showfliers=False,
                          medianprops=dict(color='black', linewidth=1.5))
-    colors = plt.cm.Set3(np.linspace(0, 1, cont_count))
+    colors = plt.cm.Set3(np.linspace(0, 1, max(1, len(cont_data))))
     for patch, color in zip(bp['boxes'], colors):
         patch.set_facecolor(color)
         patch.set_alpha(0.8)
@@ -86,11 +92,13 @@ def plot_feature_distribution(case_dir: str, case_name: str, output_path: str) -
     ax_cont.grid(axis='y', alpha=0.3, linestyle='--')
     ax_cont.axhline(y=0, color='gray', linestyle='-', alpha=0.3)
 
-    # Annotate vm to clarify it's centered
-    vm_pos = vm_idx + 1  # boxplot positions are 1-indexed
-    ax_cont.annotate('centered\naround 1.0', xy=(vm_pos, 0), xytext=(vm_pos + 0.8, 0.06),
-                     fontsize=8, color='#555555', style='italic',
-                     arrowprops=dict(arrowstyle='->', color='#999999', lw=0.8))
+    # Annotate vm only if unmasked PMU voltages are present
+    if vm_plot_pos is not None:
+        ylo, yhi = ax_cont.get_ylim()
+        ax_cont.annotate('centered\naround 1.0', xy=(vm_plot_pos, 0),
+                         xytext=(vm_plot_pos + 0.7, ylo + 0.65 * (yhi - ylo)),
+                         fontsize=8, color='#555555', style='italic',
+                         arrowprops=dict(arrowstyle='->', color='#999999', lw=0.8))
 
     # Structural degree feature (separate scale)
     if has_degree and ax_deg is not None:
@@ -149,13 +157,19 @@ def plot_split_distribution(case_dir: str, case_name: str, output_path: str) -> 
     n_features = train_f.shape[2]
     names = FEATURE_NAMES[:n_features]
 
-    continuous_indices = [FeatureIndices.P_LOAD, FeatureIndices.P_REN, FeatureIndices.VM]
-    has_degree = n_features > 10
+    vm_idx = FeatureIndices.VM
+    # If input VM is masked (OPF mode), compare Q_LOAD instead of an empty VM column
+    vm_has_obs = np.any(train_f[:, :, vm_idx] > -0.9)
+    continuous_indices = (
+        [FeatureIndices.P_LOAD, FeatureIndices.P_REN, vm_idx]
+        if vm_has_obs
+        else [FeatureIndices.P_LOAD, FeatureIndices.Q_LOAD, FeatureIndices.P_REN]
+    )
+    has_degree = n_features > FeatureIndices.DEGREE
 
     splits = {'Train': train_f, 'Val': val_f, 'Test': test_f}
     split_colors = {'Train': '#2ecc71', 'Val': '#3498db', 'Test': '#e74c3c'}
     width = 0.25
-    vm_idx = FeatureIndices.VM
 
     if has_degree:
         fig, (ax_cont, ax_deg) = plt.subplots(1, 2, figsize=(13, 6),
@@ -222,10 +236,17 @@ def plot_temporal_continuity(case_dir: str, case_name: str, output_path: str) ->
     t_train = train_f.shape[0]
     t_val = val_f.shape[0]
 
-    # Compute means excluding masked buses (vm == -1.0) for cleaner visualization
+    # Compute means excluding masked buses (vm == -1.0); fall back to solved target VM in OPF mode
     vm_data = full_sequence[:, :, FeatureIndices.VM]
     vm_masked = np.ma.masked_where(vm_data < -0.9, vm_data)
-    vm_mean = vm_masked.mean(axis=1)
+    if vm_masked.count() == 0:
+        from src.constants import TargetIndices
+        t_tr = torch.load(os.path.join(case_dir, 'train_targets.pt'), weights_only=True).numpy()
+        t_va = torch.load(os.path.join(case_dir, 'val_targets.pt'), weights_only=True).numpy()
+        t_te = torch.load(os.path.join(case_dir, 'test_targets.pt'), weights_only=True).numpy()
+        vm_mean = np.concatenate([t_tr, t_va, t_te], axis=0)[:, :, TargetIndices.VM].mean(axis=1)
+    else:
+        vm_mean = vm_masked.mean(axis=1)
     p_load_mean = full_sequence[:, :, FeatureIndices.P_LOAD].mean(axis=1)
 
     fig, ax = plt.subplots(figsize=(14, 6))

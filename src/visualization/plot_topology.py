@@ -94,21 +94,33 @@ def plot_topology_events(data_dir: str, case_name: str, output_path: str, config
                     
         state_matrices.append(frac_matrix)
 
-        # Count switches from resolution methods (or events)
-        switches = res.get('strict_contingency', 0) + res.get('relaxed_contingency', 0)
+        # Count switches from resolution methods or switching_events (supports both PF & OPF audits)
+        switches = (
+            res.get('strict_contingency', 0)
+            + res.get('strict_switch', 0)
+            + res.get('relaxed_contingency', 0)
+            + res.get('relaxed_switch', 0)
+            + res.get('opf_switch', 0)
+        )
+        if switches == 0:
+            switches = len(audit.get('switching_events', []))
         total_switches += switches
-        
+
         # Calculate trip count
         known = sum(res.values())
-        trip = val.get('generator_trips', max(0, succ - known))
-        
+        trip = (
+            res.get('trip_normal', 0)
+            + res.get('trip_after_restore', 0)
+            or val.get('generator_trips', max(0, succ - known))
+        )
+
         conv_rows.append({
             'frac': frac * 100,
             'rate': (succ / total * 100),
-            'strict_normal': res.get('strict_normal', 0),
-            'strict_contingency': res.get('strict_contingency', 0),
-            'relaxed': res.get('relaxed_contingency', 0),
-            'restored': res.get('restored_line', 0),
+            'strict_normal': res.get('strict_normal', 0) + res.get('opf', 0),
+            'strict_contingency': res.get('strict_contingency', 0) + res.get('strict_switch', 0) + res.get('opf_switch', 0),
+            'relaxed': res.get('relaxed_contingency', 0) + res.get('relaxed_switch', 0) + res.get('relaxed_normal', 0) + res.get('voltage_setpoints', 0),
+            'restored': res.get('restored_line', 0) + res.get('restored_curtailment', 0) + res.get('opf_reverted_switch', 0),
             'trip': trip,
             'fail': audit.get('failed', 0)
         })

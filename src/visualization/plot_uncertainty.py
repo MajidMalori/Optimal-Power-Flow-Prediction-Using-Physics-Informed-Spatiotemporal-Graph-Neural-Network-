@@ -60,10 +60,12 @@ def plot_spatial_comparison_grid(uncertainty_data: Dict, case_name: str,
     set_premium_aesthetics()
     net, G, pos = load_network_topology(case_name)
     
-    fig = plt.figure(figsize=(15, 10))
-    gs = GridSpec(2, 3, figure=fig, hspace=0.3, wspace=0.2)
-    
-    expected_fractions = [0.0, 0.2, 0.4, 0.6, 0.8, 1.0]
+    expected_fractions = sorted(uncertainty_data.keys()) if uncertainty_data else [0.0, 0.5, 1.0]
+    n_panels = len(expected_fractions)
+    ncols = min(3, max(1, n_panels))
+    nrows = int(np.ceil(n_panels / ncols))
+    fig = plt.figure(figsize=(5.2 * ncols, 5.2 * nrows + 1.0))
+    gs = GridSpec(nrows, ncols, figure=fig, hspace=0.3, wspace=0.2)
     
     # Global color limits
     all_spatial = [data['spatial'] for data in uncertainty_data.values() if 'spatial' in data]
@@ -75,7 +77,7 @@ def plot_spatial_comparison_grid(uncertainty_data: Dict, case_name: str,
         vmin, vmax = 0, 0.01
 
     for idx, frac in enumerate(expected_fractions):
-        ax = fig.add_subplot(gs[idx // 3, idx % 3])
+        ax = fig.add_subplot(gs[idx // ncols, idx % ncols])
         
         # Draw base topology
         nx.draw_networkx_edges(G, pos, ax=ax, alpha=0.3, width=1.5, edge_color='gray', arrows=False)
@@ -93,7 +95,9 @@ def plot_spatial_comparison_grid(uncertainty_data: Dict, case_name: str,
             if case_name != "case118":
                 nx.draw_networkx_labels(G, pos, ax=ax, font_size=7, font_weight='bold')
             
-            ax.set_title(f'{int(frac*100)}% Renewables\nμ: {uncertainty_data[frac]["mean_spatial"]:.4f} p.u.', 
+            mean_u = uncertainty_data[frac]["mean_spatial"]
+            mu_str = f"{mean_u:.2e}" if 0 < mean_u < 1e-3 else f"{mean_u:.4f}"
+            ax.set_title(f'{int(frac*100)}% Renewables\nμ: {mu_str} p.u.', 
                          fontsize=11, fontweight='bold')
         else:
             ax.text(0.5, 0.5, f'{int(frac*100)}% N/A', ha='center', va='center', transform=ax.transAxes)

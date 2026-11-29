@@ -63,6 +63,7 @@ logs/
 *.pdf
 reports/
 zips/
+*.zip
 
 # ── Documentation text files ───
 notes/

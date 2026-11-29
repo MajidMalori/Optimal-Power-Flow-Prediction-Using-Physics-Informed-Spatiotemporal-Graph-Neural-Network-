@@ -39,7 +39,40 @@ VARIANTS = {
     "no_residual":  ("GridModel", {**FULL, "encoder": "gcn"}),
     "static_graph": ("GridModel", {**FULL, "graph": "static"}),
 }
-METRICS = ("mae_vm", "mae_va", "mae_pg", "mae_qg", "power_balance")
+METRICS = ("mae_vm", "mae_va", "mae_pg", "mae_qg", "power_balance", "csr_sample", "csr_constraint")
+
+
+def run_variant_warmstart(args, name: str, out_dir: str) -> dict:
+    """Evaluate a variant's saved seed-0 checkpoint with benchmark_warmstart.py (R2.4)."""
+    model, _ = VARIANTS[name]
+    case = args.case if args.case.startswith("case") else f"case{args.case}"
+    tag = f"abl_{name}" + (f"_{args.tag}" if args.tag else "")
+    first_seed = args.seeds.split(",")[0].strip()
+    ckpt_root = os.path.join(ROOT, "checkpoints", args.task, f"qc_{case}_{tag}", f"s{first_seed}")
+    ws_out = os.path.join(out_dir, f"ws_{name}")
+    cmd = [
+        sys.executable, "-u", os.path.join(ROOT, "scripts", "benchmark_warmstart.py"),
+        "--task", args.task, "--case", case, "--models", model,
+        "--ckpt-root", ckpt_root, "--samples", str(args.ws_samples),
+        "--trials", "1", "--out", ws_out,
+    ]
+    subprocess.run(cmd, check=True)
+    ws_df = pd.read_csv(os.path.join(ws_out, "summary.csv"))
+    info = {}
+    learned = ws_df[(ws_df.model == model) & (ws_df.init == "learned")]
+    if not learned.empty:
+        row = learned.iloc[0]
+        info["ws_converged_pct"] = float(row["converged_pct"])
+        info["ws_iterations_mean"] = float(row["iterations_mean"])
+        info["ws_speedup_vs_flat"] = float(row["speedup_vs_flat"])
+        if "pre_v_csr_pct" in row:
+            info["ws_pre_v_csr_pct"] = float(row["pre_v_csr_pct"])
+    rep = ws_df[(ws_df.model == model) & (ws_df.init == "repair")]
+    if not rep.empty:
+        row = rep.iloc[0]
+        info["repair_feasible_pct"] = float(row.get("feasible_pct", np.nan))
+        info["repair_gap_pct_mean"] = float(row.get("gap_pct_mean", np.nan))
+    return info
 
 
 def run_variant(args, name: str) -> str:
@@ -54,7 +87,7 @@ def run_variant(args, name: str) -> str:
         cmd += ["--set", item]
     if args.shift:
         cmd.append("--shift")
-    if args.keep_ckpt:
+    if args.keep_ckpt or args.warmstart:
         cmd.append("--keep-ckpt")
     print(f"\n=== {name}: {' '.join(cmd[2:])}", flush=True)
     subprocess.run(cmd, check=True)
@@ -102,6 +135,9 @@ def main():
     p.add_argument("--set", action="append", default=[], metavar="SECTION.KEY=VALUE")
     p.add_argument("--shift", action="store_true")
     p.add_argument("--keep-ckpt", action="store_true")
+    p.add_argument("--warmstart", action="store_true",
+                   help="Also evaluate each ablated variant's warm-start NR/OPF convergence & CSR (R2.4)")
+    p.add_argument("--ws-samples", type=int, default=20, help="Number of test samples for --warmstart")
     p.add_argument("--collect-only", action="store_true", help="Only rebuild the table from earlier runs")
     args = p.parse_args()
 
@@ -118,12 +154,20 @@ def main():
 
     out = os.path.join(ROOT, "reports", args.task, "ablation", case + (f"_{args.tag}" if args.tag else ""))
     os.makedirs(out, exist_ok=True)
+    ws_metrics = {}
+    if args.warmstart:
+        for n in names:
+            ws_metrics[n] = run_variant_warmstart(args, n, out)
+
     pd.set_option("display.width", 220)
     for fname, title, dest in (("summary.csv", "Ablation (test set)", "ablation.csv"),
                                ("shift_summary.csv", "Ablation (unseen topologies)", "ablation_shift.csv")):
         df = collect(dirs, fname)
         if df.empty:
             continue
+        if dest == "ablation.csv" and ws_metrics:
+            ws_df = pd.DataFrame([{"variant": k, **v} for k, v in ws_metrics.items()])
+            df = df.merge(ws_df, on="variant", how="left")
         df.to_csv(os.path.join(out, dest), index=False)
         print(f"\n{title}")
         print(df.to_string(index=False, float_format=lambda v: f"{v:.4g}"))

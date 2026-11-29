@@ -370,6 +370,17 @@ class GridModel(L.LightningModule):
             if preds.shape[-1] >= 4:
                 self.log(f"{stage}_mae_pg", err[..., 2].mean(), batch_size=bs)
                 self.log(f"{stage}_mae_qg", err[..., 3].mean(), batch_size=bs)
+            if stage == "test":
+                c = self._physics.evaluate_constraints(
+                    preds[..., 0], preds[..., 1], full_targets, last_topo,
+                    p_gen_pred=gen[0], q_gen_pred=gen[1],
+                )
+                csr_sample = 100.0 * c["feasible_samples"] / max(c["total_samples"], 1)
+                total_c = 2 * c["total_p_q"] + c["total_v"] + c["total_s"]
+                sat_c = c["p_satisfied"] + c["q_satisfied"] + c["v_satisfied"] + c["s_satisfied"]
+                csr_constraint = 100.0 * sat_c / max(total_c, 1)
+                self.log(f"{stage}_csr_sample", csr_sample, batch_size=bs)
+                self.log(f"{stage}_csr_constraint", csr_constraint, batch_size=bs)
         return loss
 
     def physics_weight(self) -> float:

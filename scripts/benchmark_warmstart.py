@@ -82,6 +82,12 @@ MATCH_TOL_VM, MATCH_TOL_VA = 1e-3, 1e-3
 # ------------------------------------------------------------- models
 def find_checkpoint(root: str, model: str, case: str) -> str | None:
     files = glob.glob(os.path.join(root, "**", f"{model}_{case}", "*.ckpt"), recursive=True)
+    # When searching the top-level checkpoints/<task> root, ignore temporary ablation
+    # checkpoints (qc_*_abl_*) so main benchmarks always use full trained models.
+    if files and "_abl_" not in root:
+        non_abl = [f for f in files if "_abl_" not in f]
+        if non_abl:
+            files = non_abl
     return max(files, key=os.path.getmtime) if files else None
 
 
@@ -142,7 +148,8 @@ def pin_to_label(net, target: np.ndarray, s_base: float) -> None:
             tbl.loc[ids, "p_mw"] = w * float(target[b, cp]) * s_base
             if cq is not None:
                 tbl.loc[ids, "q_mvar"] = w * float(target[b, cq]) * s_base
-    pp.runpp(net, algorithm="nr", calculate_voltage_angles=True, tolerance_mva=1e-8, numba=True)
+    pp.runpp(net, algorithm="nr", init="results", calculate_voltage_angles=True,
+             max_iteration=30, tolerance_mva=1e-8, numba=True)
 
 
 def rebuild_steps(task: str, case: str, frac: float, T: int, steps: list[int], cfg: dict):
@@ -271,15 +278,64 @@ def repair(net, point: dict, max_iter: int, start: dict | None = None) -> dict:
 
 
 # ------------------------------------------------------------- summary
+def _ci95_half(values) -> float:
+    v = np.asarray(values, dtype=float)
+    v = v[np.isfinite(v)]
+    if len(v) < 2:
+        return float("nan")
+    return float(1.96 * v.std(ddof=1) / np.sqrt(len(v)))
+
+
+def _pre_solve_voltage_check(net, point: dict) -> dict:
+    """Check predicted voltage magnitudes against bus limits BEFORE calling any solver (F12)."""
+    vm = np.asarray(point["vm"], dtype=float)
+    v_viol = np.maximum(net.bus.min_vm_pu.values - vm, 0.0) + np.maximum(vm - net.bus.max_vm_pu.values, 0.0)
+    max_viol = float(np.nanmax(v_viol)) if len(v_viol) else 0.0
+    return {"pre_v_violation_pu": max_viol, "pre_v_feasible": bool(max_viol <= 1e-4)}
+
+
+def _post_solve_voltage_check(net, vm_solved: np.ndarray | None) -> dict:
+    """Check converged voltage magnitudes against bus limits AFTER solver finishes (F12)."""
+    if vm_solved is None:
+        return {"post_v_violation_pu": np.nan, "post_v_feasible": False}
+    vm = np.asarray(vm_solved, dtype=float)
+    v_viol = np.maximum(net.bus.min_vm_pu.values - vm, 0.0) + np.maximum(vm - net.bus.max_vm_pu.values, 0.0)
+    max_viol = float(np.nanmax(v_viol)) if len(v_viol) else 0.0
+    return {"post_v_violation_pu": max_viol, "post_v_feasible": bool(max_viol <= 1e-4)}
+
+
 def summarise(df: pd.DataFrame, task: str) -> pd.DataFrame:
     rows = []
+    flat_df = df[(df.init == "flat") & (df.model == "-")].set_index("sample")
     for (model, init), g in df.groupby(["model", "init"], sort=False):
         ok = g[g.converged]
-        r = {"model": model, "init": init, "samples": len(g), "converged_pct": 100.0 * g.converged.mean(),
-             "iterations_mean": ok.iterations.mean() if "iterations" in ok and len(ok) else np.nan,
-             "time_ms_median": g.time_ms.median()}
-        flat = df[(df.init == "flat") & (df.model == "-")].set_index("sample").time_ms
-        r["speedup_vs_flat"] = float(np.median(flat.reindex(g["sample"]).values / g.time_ms.values))
+        r = {
+            "model": model, "init": init, "samples": len(g),
+            "converged_pct": 100.0 * g.converged.mean(),
+            "converged_ci95": 100.0 * _ci95_half(g.converged.astype(float)),
+            "iterations_mean": ok.iterations.mean() if "iterations" in ok and len(ok) else np.nan,
+            "iterations_ci95": _ci95_half(ok.iterations) if "iterations" in ok and len(ok) else np.nan,
+            "time_ms_median": g.time_ms.median(),
+            "time_ms_ci95": _ci95_half(g.time_ms),
+        }
+        flat_t = flat_df.time_ms.reindex(g["sample"]).values
+        r["speedup_vs_flat"] = float(np.median(flat_t / g.time_ms.values)) if len(g) else np.nan
+        if "iterations" in ok and len(ok) >= 5 and init != "flat" and "iterations" in flat_df:
+            paired_flat = flat_df.iterations.reindex(ok["sample"]).values
+            diff = ok.iterations.values.astype(float) - paired_flat.astype(float)
+            diff = diff[np.isfinite(diff)]
+            if len(diff) >= 5 and np.any(diff != 0):
+                try:
+                    from scipy.stats import wilcoxon
+                    r["p_iter_vs_flat"] = float(wilcoxon(diff).pvalue)
+                except Exception:
+                    r["p_iter_vs_flat"] = np.nan
+            else:
+                r["p_iter_vs_flat"] = np.nan
+        if "pre_v_feasible" in g and g.pre_v_feasible.notna().any():
+            r["pre_v_csr_pct"] = 100.0 * g.pre_v_feasible.dropna().astype(bool).mean()
+        if "post_v_feasible" in g and g.post_v_feasible.notna().any():
+            r["post_v_csr_pct"] = 100.0 * g.post_v_feasible.dropna().astype(bool).mean()
         if "gap_pct" in g:
             # The repair route's cost only means something when it is feasible.
             r["gap_pct_mean"] = (g[g.feasible == True] if init == "repair" else ok).gap_pct.mean()  # noqa: E712
@@ -291,6 +347,16 @@ def summarise(df: pd.DataFrame, task: str) -> pd.DataFrame:
                 r[c + "_mean"] = ok[c].mean()
         rows.append(r)
     return pd.DataFrame(rows)
+
+
+def summarise_by_frac(df: pd.DataFrame, task: str) -> pd.DataFrame:
+    """Per-renewable-fraction breakdown of convergence, iterations, speed-up, and CSR (R1.6)."""
+    parts = []
+    for frac, gf in df.groupby("frac", sort=True):
+        s = summarise(gf, task)
+        s.insert(0, "frac", float(frac))
+        parts.append(s)
+    return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
 
 
 # ---------------------------------------------------------------- main
@@ -369,27 +435,30 @@ def main():
         by_t = {int(tpos[r]): r for r in rows_here}
         for t, net, res in rebuild_steps(args.task, case, frac, T, sorted(by_t), cfg):
             r = by_t[t]
-            if args.task == "pf":
-                try:
-                    pin_to_label(net, targets[r], s_base)
-                except Exception:
-                    dropped += 1
-                    continue
             ref_vm = targets[r, :, TargetIndices.VM] + 1.0
             ref_va = targets[r, :, TargetIndices.VA]
             vm, va = net.res_bus.vm_pu.values, np.deg2rad(net.res_bus.va_degree.values)
+            if args.task == "pf" and (np.abs(vm - ref_vm).max() > MATCH_TOL_VM or np.abs(va - ref_va).max() > MATCH_TOL_VA):
+                try:
+                    pin_to_label(net, targets[r], s_base)
+                    vm, va = net.res_bus.vm_pu.values, np.deg2rad(net.res_bus.va_degree.values)
+                except Exception:
+                    dropped += 1
+                    continue
             if np.abs(vm - ref_vm).max() > MATCH_TOL_VM or np.abs(va - ref_va).max() > MATCH_TOL_VA:
                 dropped += 1
                 continue
             key = {"sample": r, "frac": frac, "t": t}
             if args.task == "pf":
-                runs = {("-", i): run_pf(net, i, None, max_iter, trials) for i in ("flat", "dc")}
+                runs = {("-", i): (run_pf(net, i, None, max_iter, trials), {}) for i in ("flat", "dc")}
                 for name, (pos, out) in preds.items():
                     point = {"vm": out["vm"][pos[r]], "va_rad": out["va_rad"][pos[r]]}
-                    runs[(name, "learned")] = run_pf(net, "learned", point, max_iter, trials)
-                for (name, init), run in runs.items():
+                    pre = _pre_solve_voltage_check(net, point)
+                    runs[(name, "learned")] = (run_pf(net, "learned", point, max_iter, trials), pre)
+                for (name, init), (run, pre) in runs.items():
+                    post = _post_solve_voltage_check(net, run.get("vm") if run["converged"] else None)
                     row = {**key, "model": name, "init": init, "converged": run["converged"],
-                           "iterations": run["iterations"], "time_ms": run["time_ms"]}
+                           "iterations": run["iterations"], "time_ms": run["time_ms"], **pre, **post}
                     if run["converged"]:
                         row["solution_err_vm"] = float(np.abs(run["vm"] - ref_vm).max())
                         row["solution_err_va"] = float(np.abs(run["va_rad"] - ref_va).max())
@@ -397,17 +466,19 @@ def main():
             else:
                 # The labeller left the OPF-ready network with its solution.
                 ref_cost = float(res.objective)
-                runs = {("-", i): solve_opf(net, i) for i in ("flat", "pf", "dcopf")}
+                runs = {("-", i): (solve_opf(net, i), {}) for i in ("flat", "pf", "dcopf")}
                 for name, (pos, out) in preds.items():
                     point = {k: out[k][pos[r]] for k in ("vm", "va_rad", "pg_mw", "qg_mvar")}
-                    runs[(name, "learned")] = solve_opf(net, "learned", point)
+                    pre = _pre_solve_voltage_check(net, point)
+                    runs[(name, "learned")] = (solve_opf(net, "learned", point), pre)
                     rep = repair(net, point, max_iter)
                     rows.append({**key, "model": name, "init": "repair",
-                                 "gap_pct": gap_pct(rep.get("cost"), ref_cost), **rep})
-                for (name, init), run in runs.items():
+                                 "gap_pct": gap_pct(rep.get("cost"), ref_cost), **pre, **rep})
+                for (name, init), (run, pre) in runs.items():
+                    post = _post_solve_voltage_check(net, run.vm if run.converged else None)
                     rows.append({**key, "model": name, "init": init, "converged": run.converged,
                                  "iterations": run.iterations, "time_ms": run.time_ms,
-                                 "gap_pct": gap_pct(run.cost, ref_cost)})
+                                 "gap_pct": gap_pct(run.cost, ref_cost), **pre, **post})
         print(f"  frac={frac:.1f}: {len({x['sample'] for x in rows if x['frac'] == frac})}/{len(rows_here)} steps rebuilt")
 
     if not rows:
@@ -415,10 +486,12 @@ def main():
     df = pd.DataFrame(rows)
     summary = summarise(df, args.task)
     summary["infer_ms"] = summary.model.map({n: o["infer_ms"] for n, (_, o) in preds.items()})
+    by_frac = summarise_by_frac(df, args.task)
     out_dir = args.out or os.path.join(ROOT, "reports", args.task, "warmstart", case)
     os.makedirs(out_dir, exist_ok=True)
     df.to_csv(os.path.join(out_dir, "samples.csv"), index=False)
     summary.to_csv(os.path.join(out_dir, "summary.csv"), index=False)
+    by_frac.to_csv(os.path.join(out_dir, "summary_by_frac.csv"), index=False)
     pd.set_option("display.width", 200)
     print(summary.to_string(index=False, float_format=lambda v: f"{v:.4g}"))
     if dropped:

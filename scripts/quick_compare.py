@@ -189,7 +189,7 @@ def summarise(runs, models, base, prefix, path, title):
     """Mean +/- 95 % CI per model for the metrics with ``prefix``, skill against
     the per-bus-mean baseline, printed and saved to ``path``."""
     metric_cols = [c for c in METRICS if prefix + c in runs] + \
-                  [c for c in ("power_balance", "voltage_limit", "branch_capacity") if prefix + c in runs]
+                  [c for c in ("power_balance", "voltage_limit", "branch_capacity", "csr_sample", "csr_constraint") if prefix + c in runs]
     summary = []
     for m in models:
         sub = runs[runs.model == m]
