@@ -225,6 +225,7 @@ def main():
     parser.add_argument("--case", type=str, default=None, help="Comma separated cases (e.g., '33,57' or 'all')")
     parser.add_argument("--models", type=str, default=None, help="Comma separated models or 'all'")
     parser.add_argument("--epochs", type=int, default=None, help="Override training max epochs")
+    parser.add_argument("--batch-size", type=int, default=None, help="Override training batch size")
     parser.add_argument("--offline", action="store_true", help="Force W&B offline mode (fast, sync later)")
     parser.add_argument("--no-plots", action="store_true", help="Skip training figures (CSV metrics are still written)")
     parser.add_argument("--keep-existing", action="store_true", help="Keep existing model reports under reports/<task>/training/<case> and merge into summary")
@@ -242,6 +243,8 @@ def main():
         if 'trainer' not in config:
             config['trainer'] = {}
         config['trainer']['max_epochs'] = args.epochs
+    if args.batch_size is not None:
+        config.setdefault('data', {})['batch_size'] = args.batch_size
 
     # ── Resolve W&B mode: CLI flags override YAML ────────────────────────
     if args.online:
