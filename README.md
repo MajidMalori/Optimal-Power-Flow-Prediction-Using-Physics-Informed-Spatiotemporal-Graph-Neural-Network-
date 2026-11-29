@@ -1,6 +1,10 @@
 # Optimal Power Flow Prediction Using Physics-Informed Spatiotemporal Graph Neural Networks
 
-This repository outlines the detailed study of Graph Neural Network (GNN) architectures for predicting AC Optimal Power Flow (ACOPF) solutions in electrical distribution and transmission grids under dynamic topology changes. The system simulates realistic grid conditions including renewable energy integration, configuration switching (line rerouting), and stochastic weather models. It then trains and benchmarks seven distinct neural architectures ranging from static spatial baselines to physics-informed spatiotemporal models.
+This repository studies Physics-Informed Spatiotemporal Graph Neural Network (PISTGNN) architectures for **AC Power Flow (AC-PF)** and **AC Optimal Power Flow (AC-OPF)** prediction and solver warm-starting on IEEE distribution and transmission grids (`case33`, `case57`, `case118`) under dynamic topology switching and stochastic renewable energy variability.
+
+It trains and benchmarks **9 main neural architectures** (built from a single configurable `GridModel` in `src/models/base.py`, plus `NodeMLP` for local ablation) — ranging from static/dynamic GCNs and physics-informed MLPs to physics-informed spatiotemporal residual GCN-LSTM/GRU models — across accuracy, constraint satisfaction (pre-solve and post-solve), solver-in-the-loop warm-starting, Predict-then-Repair, component ablations, renewable stress tests, and computational break-even cost.
+
+> **Branch note:** The original pre-revision codebase is preserved on the [`v1-original`](https://github.com/MajidMalori/Optimal-Power-Flow-Prediction-Using-Physics-Informed-Spatiotemporal-Graph-Neural-Network-/tree/v1-original) branch. Full revision notes are tracked in [docs/revision_log.md](docs/revision_log.md).
 
 ---
 
@@ -8,27 +12,24 @@ This repository outlines the detailed study of Graph Neural Network (GNN) archit
 
 - [Problem Statement](#problem-statement)
 - [Mathematical Formulation](#mathematical-formulation)
-  - [AC Power Flow Equations](#ac-power-flow-equations)
+  - [AC Power Flow & AC-OPF Equations](#ac-power-flow--ac-opf-equations)
   - [Physics-Informed Loss Function](#physics-informed-loss-function)
-  - [Graph Convolution](#graph-convolution)
-  - [Per-Unit Normalization](#per-unit-normalization)
+  - [Admittance-Weighted Graph Convolution & Architecture Enhancements](#admittance-weighted-graph-convolution--architecture-enhancements)
+  - [Per-Unit & Per-Bus Normalization](#per-unit--per-bus-normalization)
 - [Model Architectures](#model-architectures)
 - [Data Pipeline](#data-pipeline)
   - [Test Cases](#test-cases)
-  - [Feature Vector](#feature-vector)
-  - [Load and Renewable Profiles](#load-and-renewable-profiles)
-  - [Configuration Switching](#configuration-switching)
-  - [Preprocessing](#preprocessing)
+  - [20-Dimensional Feature Vector & Leakage Prevention](#20-dimensional-feature-vector--leakage-prevention)
+  - [Load, Renewable Profiles & Configuration Switching](#load-renewable-profiles--configuration-switching)
+  - [Preprocessing & Per-Task Layout](#preprocessing--per-task-layout)
 - [Project Structure](#project-structure)
 - [Installation](#installation)
 - [Usage](#usage)
-  - [Quick Start](#quick-start)
-  - [Individual Pipeline Steps](#individual-pipeline-steps)
-  - [Parallel Pipeline Execution](#parallel-pipeline-execution)
-  - [Makefile Reference](#makefile-reference)
+  - [End-to-End Pipeline (OPF & PF)](#end-to-end-pipeline-opf--pf)
+  - [Warm-Start, Ablation, Stress & Cost Benchmarks](#warm-start-ablation-stress--cost-benchmarks)
+  - [Defense & Cost Figure Generation](#defense--cost-figure-generation)
 - [Configuration](#configuration)
-- [Evaluation and Benchmarking](#evaluation-and-benchmarking)
-- [Warm-Start Benchmark Suite](#warm-start-benchmark-suite)
+- [Evaluation, Warm-Start & Predict-then-Repair](#evaluation-warm-start--predict-then-repair)
 - [Hyperparameter Optimization (MoSOA)](#hyperparameter-optimization-mosoa)
 - [Testing](#testing)
 - [Experiment Tracking](#experiment-tracking)
@@ -37,199 +38,151 @@ This repository outlines the detailed study of Graph Neural Network (GNN) archit
 
 ## Problem Statement
 
-Solving AC Optimal Power Flow is computationally expensive. Classical solvers (Newton-Raphson, Gauss-Seidel) require iterative matrix operations at every timestep, which becomes a bottleneck for real-time grid operation, especially as renewable energy sources introduce high-frequency variability in both generation and topology.
+Solving AC Power Flow (Newton-Raphson) and AC Optimal Power Flow (interior-point PIPS) repeatedly under high-frequency renewable variability and topology reconfiguration is computationally expensive.
 
-This project trains GNNs to approximate ACOPF solutions directly from the grid state (bus power injections, voltage measurements, and topology) in a single forward pass. The key question is whether encoding physical constraints into the training loss and incorporating temporal dependencies improves prediction accuracy and physical feasibility compared to purely data-driven baselines.
+This project investigates two operational questions across both **AC-PF (`--task pf`)** and **AC-OPF (`--task opf`)**:
+1. **Direct Surrogate Prediction:** Does combining dynamic admittance-weighted graph convolution, residual skip connections, temporal recurrence (LSTM/GRU), and differentiable AC physics penalties improve voltage/dispatch accuracy and physical feasibility under nominal and stressed renewable regimes?
+2. **Solver-in-the-Loop Acceleration:** Does using neural predictions as an **interiorized warm-start** for exact AC-PF / AC-OPF solvers (or as set-points for a fast **Predict-then-Repair** NR projection) reduce solver iterations, wall-clock time, and total computational cost including data generation and training?
 
 ---
 
 ## Mathematical Formulation
 
-### AC Power Flow Equations
+### AC Power Flow & AC-OPF Equations
 
-The AC power flow equations govern the relationship between voltage phasors and power injections at each bus in the network. For bus `i` in an `N`-bus system:
+For bus $i$ in an $N$-bus network:
 
 **Complex Voltage Phasor:**
 
-$$V_i = |V_i| \cdot e^{j \cdot \theta_i}$$
+$$V_i = |V_i| e^{j\theta_i}$$
 
-where `|V_i|` is the voltage magnitude (p.u.) and `θ_i` is the voltage angle (radians).
+where $|V_i|$ is the voltage magnitude (p.u.) and $\theta_i$ is the voltage angle (radians).
 
-**Current Injection (Ohm's Law for Networks):**
+**Bus Current & Complex Power Injection:**
 
-$$I_i = \sum_{k=1}^{N} Y_{ik} \cdot V_k$$
+$$I_i = \sum_{k=1}^{N} Y_{ik} V_k, \qquad S_i = V_i I_i^* = P_i + j Q_i$$
 
-where `Y_{ik}` is the `(i, k)` entry of the bus admittance matrix (Ybus). The Ybus encodes the network topology: `Y_{ik} = -y_{ik}` for the mutual admittance between buses `i` and `k`, and `Y_{ii} = Σ_{k≠i} y_{ik}` for the self-admittance.
+Expanding into real and reactive components ($Y_{ik} = G_{ik} + j B_{ik}$):
 
-**Complex Power Injection:**
+$$\begin{aligned}
+P_i &= |V_i| \sum_{k=1}^{N} |V_k| \left(G_{ik}\cos(\theta_i - \theta_k) + B_{ik}\sin(\theta_i - \theta_k)\right) \\
+Q_i &= |V_i| \sum_{k=1}^{N} |V_k| \left(G_{ik}\sin(\theta_i - \theta_k) - B_{ik}\cos(\theta_i - \theta_k)\right)
+\end{aligned}$$
 
-$$S_i = V_i \cdot I_i^* = P_i + j \cdot Q_i$$
+**Net Bus Power Injection:**
 
-Expanding this gives the standard power balance equations:
+$$\begin{aligned}
+P_{\text{net},i} &= P_{\text{ext},i} + P_{\text{conv},i} + P_{\text{ren},i} - P_{\text{load},i} \\
+Q_{\text{net},i} &= Q_{\text{ext},i} + Q_{\text{conv},i} + Q_{\text{ren},i} - Q_{\text{load},i}
+\end{aligned}$$
 
-**Active Power Balance:**
-
-$$P_i = |V_i| \cdot \sum_{k=1}^{N} |V_k| \cdot (G_{ik}\cos(\theta_i - \theta_k) + B_{ik}\sin(\theta_i - \theta_k))$$
-
-**Reactive Power Balance:**
-
-$$Q_i = |V_i| \cdot \sum_{k=1}^{N} |V_k| \cdot (G_{ik}\sin(\theta_i - \theta_k) - B_{ik}\cos(\theta_i - \theta_k))$$
-
-where `G_{ik} + j·B_{ik} = Y_{ik}` are the real (conductance) and imaginary (susceptance) components of the admittance matrix.
-
-**Net Power Injection at Bus `i`:**
-
-$$\begin{aligned} P_{net,i} &= P_{ext,i} + P_{gen,i} + P_{ren,i} - P_{load,i} \\ Q_{net,i} &= Q_{ext,i} + Q_{gen,i} + Q_{ren,i} - Q_{load,i} \end{aligned}$$
+In **AC-OPF**, generation dispatch $(P_{\text{gen},i}, Q_{\text{gen},i})$ is co-optimized with bus voltages $(|V_i|, \theta_i)$ to minimize quadratic generation cost $\sum_g (c_{0,g} + c_{1,g} P_g + c_{2,g} P_g^2)$ subject to AC power balance, bus voltage limits, generator P/Q limits, and branch thermal ratings.
 
 ### Physics-Informed Loss Function
 
-The total loss for physics-informed models is:
+The total training loss for physics-informed models is:
 
-$$L_{total} = L_{data} + \lambda_P L_{power} + \lambda_V L_{voltage} + \lambda_S L_{branch}$$
+$$L_{\text{total}} = L_{\text{data}} + w(e)\left(\lambda_P L_{\text{power}} + \lambda_V L_{\text{voltage}} + \lambda_S L_{\text{branch}}\right)$$
 
-Each term is defined below.
+where $w(e) \in [0, 1]$ is an optional linear physics warm-up ramp over `physics_warmup_epochs` ($w(e) = 1$ when `physics_warmup_epochs = 0`).
 
-#### 1. Data Loss (MSE)
+#### 1. Task-Aware Data Loss ($L_{\text{data}}$)
 
-$$L_{data} = \frac{1}{NB} \sum_{i=1}^{N} \sum_{b=1}^{B} [(\hat{V}_{m,b,i} - V_{m,b,i})^2 + (\hat{\theta}_{b,i} - \theta_{b,i})^2]$$
+Computed in per-bus standardized space (when `target_norm: "per_bus"`) using MSE (or L1 via `model.data_loss`):
 
-where `V̂m` and `θ̂` are the predicted voltage magnitude deviation and angle, and `Vm`, `θ` are the ground-truth values from pandapower.
+- **AC-PF (`--task pf`, 2 outputs per bus):**
 
-#### 2. Power Balance Loss (Equality Constraint)
+$$L_{\text{data}}^{\text{PF}} = \frac{1}{NB}\sum_{b=1}^{B}\sum_{i=1}^{N}\left[(\hat{V}_{m,b,i} - V_{m,b,i})^2 + (\hat{\theta}_{b,i} - \theta_{b,i})^2\right]$$
 
-$$L_{power} = \frac{1}{NB} \sum [(P_{calc,i} - P_{net,true,i})^2 + (Q_{calc,i} - Q_{net,true,i})^2]$$
+- **AC-OPF (`--task opf`, 4 outputs per bus):**
 
-The calculated power `P_calc` and `Q_calc` are derived from the predicted voltages using the AC power flow equations above. The true net power `P_net_true` comes from the ground-truth target vector (not from the predictions).
+$$L_{\text{data}}^{\text{OPF}} = \frac{1}{NB}\sum_{b=1}^{B}\sum_{i=1}^{N}\left[(\hat{V}_{m,b,i} - V_{m,b,i})^2 + (\hat{\theta}_{b,i} - \theta_{b,i})^2 + (\hat{P}_{g,b,i} - P_{g,b,i})^2 + (\hat{Q}_{g,b,i} - Q_{g,b,i})^2\right]$$
 
-In the code, this is computed as:
+> **Fair Model Selection:** Early stopping and checkpoint selection always monitor `val_data_loss` (not total `val_loss`), ensuring physics-informed and purely data-driven models are selected by the exact same validation criterion.
 
-```python
-V_complex = (Vm_pred + 1.0) · exp(j · Va_pred)          # Reconstruct phasor
-I_injected = Y_bus @ V_complex                            # Current injection
-S_calc = V_complex · conj(I_injected)                     # Complex power
-P_calc = Re(S_calc)
-Q_calc = Im(S_calc)
-```
+#### 2. Power Balance Loss ($L_{\text{power}}$, Equality Constraint)
 
-#### 3. Voltage Limit Loss (Inequality Constraint)
+$$L_{\text{power}} = \frac{1}{NB} \sum_{b=1}^{B}\sum_{i=1}^{N} \left[(P_{\text{calc},b,i} - P_{\text{net},b,i})^2 + (Q_{\text{calc},b,i} - Q_{\text{net},b,i})^2\right]$$
 
-$$L_{voltage} = \frac{1}{NB} \sum [\text{ReLU}(|V_i| - V_{max})^2 + \text{ReLU}(V_{min} - |V_i|)^2]$$
+Each sample gathers its own active topology's bus admittance matrix $Y_{\text{bus}}^{(k)}$ (`k = 0` for base topology, `k > 0` for switched topologies):
+- **PF mode:** $P_{\text{net}}, Q_{\text{net}}$ come from the solved ground-truth injections.
+- **OPF mode:** $P_{\text{net}}, Q_{\text{net}}$ use the model's **own predicted dispatch** $(\hat{P}_g, \hat{Q}_g)$ minus bus load, enforcing self-consistent AC physics without target leakage.
 
-This penalizes predicted voltage magnitudes that fall outside the operational bounds. The bounds are case-specific:
+#### 3. Voltage Limit Loss ($L_{\text{voltage}}$, Inequality Constraint)
 
-| System    | V_min (p.u.) | V_max (p.u.) | S_base (MVA) |
-| :-------- | :----------- | :----------- | :----------- |
-| Case 33   | 0.85         | 1.15         | 10           |
-| Case 57   | 0.90         | 1.10         | 100          |
-| Case 118  | 0.90         | 1.10         | 100          |
+$$L_{\text{voltage}} = \frac{1}{NB} \sum_{b=1}^{B}\sum_{i=1}^{N} \left[\text{ReLU}(|V_{b,i}| - V_{\max})^2 + \text{ReLU}(V_{\min} - |V_{b,i}|)^2\right]$$
 
-#### 4. Branch Capacity Loss (Inequality Constraint)
+| System | $V_{\min}$ (p.u.) | $V_{\max}$ (p.u.) | $S_{\text{base}}$ (MVA) |
+| :--- | :---: | :---: | :---: |
+| `case33` (Baran & Wu) | 0.85 | 1.15 | 10 |
+| `case57` (MATPOWER) | 0.90 | 1.10 | 100 |
+| `case118` (MATPOWER) | 0.90 | 1.10 | 100 |
 
-$$L_{branch} = \frac{1}{LB} \sum [\text{ReLU}(|S_k| - S_{k,max})^2]$$
+#### 4. Exact $\pi$-Model Branch Thermal Capacity Loss ($L_{\text{branch}}$, Inequality Constraint)
 
-where the branch apparent power flow is:
+Branch apparent power flows use the **exact MATPOWER $\pi$-model** per topology `(y_ff, y_ft, y_tf, y_tt)` extracted from `pandapower` (capturing line shunt charging, transformer tap ratios, phase shifts, and parallel branches):
 
-$$\begin{aligned} I_k &= Y_{branch,k} (V_{from,k} - V_{to,k}) \\ |S_k| &= |V_{from,k} \cdot I_k^*| \end{aligned}$$
+$$\begin{aligned}
+I_{\text{from},k} &= y_{ff,k} V_{\text{from},k} + y_{ft,k} V_{\text{to},k}, \qquad I_{\text{to},k} = y_{tf,k} V_{\text{from},k} + y_{tt,k} V_{\text{to},k} \\
+S_{\text{from},k} &= V_{\text{from},k} I_{\text{from},k}^*, \qquad S_{\text{to},k} = V_{\text{to},k} I_{\text{to},k}^*
+\end{aligned}$$
 
-`Y_branch_k` is the series admittance of branch `k`, extracted as `-Y_{bus}[from, to]`. `S_k_max` is the thermal rating of the branch in per-unit.
+$$L_{\text{branch}} = \frac{1}{LB}\sum_{b=1}^{B}\sum_{k=1}^{L} \text{ReLU}\!\left(\max(|S_{\text{from},b,k}|, |S_{\text{to},b,k}|) - S_{k,\max}\right)^2$$
 
-#### Default Loss Weights
+#### Default Loss Weights (`configs/training.yaml`)
 
-| Parameter | Symbol | Default Value |
-| :-------- | :----- | :------------ |
-| Power balance weight | λ_P | 0.1 |
-| Voltage limit weight | λ_V | 0.01 |
-| Branch capacity weight | λ_S | 0.01 |
+| Parameter | Symbol | Default |
+| :--- | :---: | :---: |
+| `lambda_power_balance` | $\lambda_P$ | `0.1` |
+| `lambda_voltage_limit` | $\lambda_V$ | `0.01` |
+| `lambda_branch_capacity` | $\lambda_S$ | `0.01` |
 
-These are configurable in `configs/training.yaml` under `physics_loss`.
+### Admittance-Weighted Graph Convolution & Architecture Enhancements
 
-### Graph Convolution
+Graph encoders use the Kipf & Welling (2017) normalized graph convolution with optional admittance edge weighting:
 
-All models use the GCN convolution operator from Kipf & Welling (2017):
+$$H^{(l+1)} = \sigma\!\left(\tilde{D}^{-1/2} \tilde{A}_w \tilde{D}^{-1/2} H^{(l)} W^{(l)}\right)$$
 
-$$H^{(l+1)} = \sigma(\tilde{D}^{-1/2} \tilde{A} \tilde{D}^{-1/2} H^{(l)} W^{(l)})$$
+where $\tilde{A}_w = A_w + I$ weights each active line $(i, j)$ by its series admittance magnitude $|y_{ij}|$ (`edge_weights: "admittance"`). By default (`configs/training.yaml`), GCN encoders also include:
+- **Per-bus learned embedding** (`node_embedding: 16`) appended to node features.
+- **Whole-grid global context** (`global_context: true`) broadcasting a pooled grid summary to every bus after each layer (mitigating limited receptive field on large networks like `case118`).
+- **Jumping Knowledge** (`jk: true`) concatenating input and intermediate layer representations into the output head.
+- **Residual GCN blocks** (`ResidualGCNBlock`) for `PIResnetGCLSTM` and `PIResnetGCGRU`.
 
-where:
-- `Ã = A + I` is the adjacency matrix with added self-loops
-- `D̃` is the diagonal degree matrix of `Ã`
-- `H^(l)` is the node feature matrix at layer `l`
-- `W^(l)` is the learnable weight matrix at layer `l`
-- `σ` is a nonlinearity (ReLU)
+### Per-Unit & Per-Bus Normalization
 
-The adjacency matrix `A` is derived from the Ybus: two buses are connected (`A_{ij} = 1`) if there is an in-service line between them. For dynamic models, `A` changes per timestep based on the current switching state.
-
-### Per-Unit Normalization
-
-All power quantities (MW, MVar) are normalized by the system base `S_base`:
-
-$$x_{pu} = \frac{x_{MW}}{S_{base}}$$
-
-Voltage magnitudes are mean-centered around the nominal value:
-
-$$Vm_{feature} = Vm_{pu} - 1.0$$
-
-Voltage angles are left in radians (already small-scale). Bus degree is normalized by the maximum degree observed in the base topology.
+- Power quantities (MW, MVar) are normalized by $S_{\text{base}}$: $x_{\text{pu}} = x_{\text{MW}} / S_{\text{base}}$.
+- Voltage magnitudes are centered around nominal: $V_{m,\text{feat}} = |V|_{\text{pu}} - 1.0$.
+- Voltage angles are stored in radians; bus degree is normalized by the maximum base-topology degree.
+- **Per-bus target scaling (`target_norm: "per_bus"`):** Targets are standardized per bus using training-split mean and standard deviation so small-variance voltage magnitudes and larger-variance angles/dispatches are trained on balanced scales.
 
 ---
 
 ## Model Architectures
 
-The project implements seven model architectures, organized into three categories:
+All architectures are implemented as named presets of a single configurable `GridModel` in [src/models/base.py](src/models/base.py) and registered in [src/models/__init__.py](src/models/__init__.py).
 
-### Spatial-Only Models
+### Spatial & MLP Baselines (Input shape: `(B, N, F)`)
 
-These process one timestep at a time. Input shape: `(B, N, F)` where `B` is batch size, `N` is number of buses, `F` is number of features.
+| # | Preset | Encoder | Graph | Physics Loss | Description |
+|:-:|--------|---------|-------|:------------:|-------------|
+| 1 | `StandardGCN` | GCN | Static | No | Fixed base-topology GCN baseline (ignores switching). |
+| 2 | `DynamicGCN` | GCN | Dynamic | No | Topology-aware GCN updated per switching event. |
+| 3 | `PIGCN` | GCN | Dynamic | Yes | Physics-informed dynamic GCN. |
+| 4 | `MLP` | Global MLP | — | No | Whole-grid flattened MLP baseline (sees all buses simultaneously). |
+| 5 | `PIMLP` | Global MLP | — | Yes | Whole-grid flattened MLP with physics-informed loss. |
+| — | `NodeMLP` | Per-node MLP | — | No | Local per-bus MLP (optional ablation baseline). |
 
-| # | Model | Class | Physics Loss | Adjacency | Description |
-|---|-------|-------|:------------:|:---------:|-------------|
-| 1 | StandardGCN | `StandardGCN` | No | Static | Baseline model that uses a fixed adjacency matrix loaded from disk, ignoring any topology changes. |
-| 2 | DynamicGCN | `DynamicGCN` | No | Dynamic | Similar to the StandardGCN, but the adjacency matrix is updated for every sample to reflect the current switching state. |
-| 3 | PIGCN | `PIGCN` | Yes | Dynamic | Physics-Informed GCN with the same forward pass as Model 2, but the training loss incorporates power balance, voltage limit, and branch capacity penalties. |
+### Spatiotemporal Models (Input shape: `(B, T, N, F)`, default `T = 4`)
 
-### Spatiotemporal Models
+| # | Preset | Encoder | Temporal Layer | Physics Loss | Description |
+|:-:|--------|---------|----------------|:------------:|-------------|
+| 6 | `PIGCLSTM` | GCN | LSTM | Yes | Dynamic GCN spatial encoder + per-node LSTM. |
+| 7 | `PIGCGRU` | GCN | GRU | Yes | Dynamic GCN spatial encoder + per-node GRU. |
+| 8 | `PIResnetGCLSTM` | Residual GCN | LSTM | Yes | Residual GCN blocks + per-node LSTM. |
+| 9 | `PIResnetGCGRU` | Residual GCN | GRU | Yes | Residual GCN blocks + per-node GRU. |
 
-These process a sequence of `T` timesteps. Input shape: `(B, T, N, F)`. They predict the state at the final timestep of the sequence.
-
-| # | Model | Class | GCN Type | Temporal Layer | Description |
-|---|-------|-------|----------|----------------|-------------|
-| 4 | PIGCLSTM | `PIGCLSTM` | Standard GCNConv | LSTM | GCN extracts spatial features at each timestep. The per-node embeddings are then passed through an LSTM to capture temporal dependencies. |
-| 5 | PIGCGRU | `PIGCGRU` | Standard GCNConv | GRU | Same as Model 4 but with a GRU instead of LSTM. Fewer parameters, generally faster. |
-| 6 | PIResnetGCLSTM | `PIResnetGCLSTM` | Residual GCNConv | LSTM | Uses Residual GCN blocks (two GCNConv layers with a skip connection) to mitigate oversmoothing in deep GNNs. Temporal layer is LSTM. |
-| 7 | PIResnetGCGRU | `PIResnetGCGRU` | Residual GCNConv | GRU | Residual GCN blocks with GRU. |
-
-All spatiotemporal models (4–7) use physics-informed loss. The temporal architecture follows this pattern:
-
-```text
-For each sample b in batch:
-  For each timestep t in sequence:
-    h_{b,t} = GCN(X_{b,t}, A_{b,t})            # Spatial embedding [N, H]
-  H_b = stack(h_{b,1}, ..., h_{b,T})            # [T, N, H]
-  H_b = reshape(H_b) → [N, T, H]               # Per-node sequences
-  O_b = RNN(H_b)                                # Temporal processing
-  pred_b = Linear(O_b[:, -1, :])                # Last timestep output [N, 2]
-```
-
-The output is always `(B, N, 2)`, representing the predicted voltage magnitude deviation and voltage angle for each bus.
-
-### Residual GCN Block
-
-The `ResidualGCNBlock` implements:
-
-```text
-identity = shortcut(x)
-h = ReLU(GCNConv_1(x, A))
-h = GCNConv_2(h, A)
-output = ReLU(h + identity)
-```
-
-If the input and output dimensions differ, `shortcut` is a linear projection. Otherwise it is the identity function.
-
-### Optimizer and Scheduler
-
-All models use:
-- **Optimizer:** Adam (lr = 0.001)
-- **Scheduler:** ReduceLROnPlateau (patience = 10, factor = 0.5, monitors `val_loss`)
-- **Early Stopping:** patience = 20 epochs on `val_loss`
+All models use Adam (`lr = 0.001`), `ReduceLROnPlateau` (`patience = 10`, `factor = 0.5`), and `EarlyStopping` (`patience = 20`) monitoring `val_data_loss`.
 
 ---
 
@@ -237,125 +190,40 @@ All models use:
 
 ### Test Cases
 
-The project uses three standard IEEE test systems provided by `pandapower`:
+| Case | Buses | Lines | Grid Type | Base MVA | Source |
+|---|---:|---:|---|:---:|---|
+| `case33` | 33 | 37 | Radial distribution (with tie-lines) | 10 | `pandapower` (Baran & Wu) |
+| `case57` | 57 | 80 | Meshed transmission | 100 | MATPOWER JSON (`src/processing/networks/`) |
+| `case118` | 118 | 186 | Meshed transmission | 100 | MATPOWER JSON (`src/processing/networks/`) |
 
-| Case | Buses | Lines | Type | Topology | Base MVA |
-|------|------:|------:|------|----------|:--------:|
-| `case33` (Baran & Wu) | 33 | 37 | Distribution (radial) | Has tie-lines (normally open) | 10 |
-| `case57` | 57 | 80 | Transmission (meshed) | No tie-lines | 100 |
-| `case118` | 118 | 186 | Transmission (meshed) | No tie-lines | 100 |
+### 20-Dimensional Feature Vector & Leakage Prevention
 
-### Feature Vector
+Each bus at each timestep has **20 features** (`src/constants.py: FeatureIndices`):
 
-Each bus at each timestep is described by an 11-dimensional feature vector:
+| Indices | Features | Description |
+|:-------:|----------|-------------|
+| `0–1` | `p_load`, `q_load` | Active & reactive bus load (p.u.) |
+| `2–3` | `p_ext_grid`, `q_ext_grid` | External/slack grid injection (masked in OPF) |
+| `4–5` | `p_conv`, `q_conv` | Conventional generator injection (masked in OPF) |
+| `6–7` | `p_ren`, `q_ren` | Renewable injection (PF) or available renewable forecast (OPF) |
+| `8–9` | `vm`, `va` | Noisy PMU voltage magnitude deviation & angle (masked in OPF) |
+| `10` | `degree` | Normalized active bus degree |
+| `11–14` | `pg_max`, `pg_min`, `qg_max`, `qg_min` | Static bus generator P/Q capability limits (p.u.) |
+| `15–16` | `cost_c1`, `cost_c2` | Linear & quadratic generator cost coefficients |
+| `17–19` | `is_slack`, `is_pv`, `vm_set` | Bus-type flags & PV voltage set-point deviation |
 
-| Index | Feature | Unit | Description |
-|:-----:|---------|------|-------------|
-| 0 | `P_LOAD` | MW → p.u. | Active power consumed at this bus |
-| 1 | `Q_LOAD` | MVar → p.u. | Reactive power consumed at this bus |
-| 2 | `P_EXT_GRID` | MW → p.u. | Active power from the external grid (slack bus) |
-| 3 | `Q_EXT_GRID` | MVar → p.u. | Reactive power from the external grid |
-| 4 | `P_CONV` | MW → p.u. | Active power from conventional generators |
-| 5 | `Q_CONV` | MVar → p.u. | Reactive power from conventional generators |
-| 6 | `P_REN` | MW → p.u. | Active power from renewable generators (solar/wind) |
-| 7 | `Q_REN` | MVar → p.u. | Reactive power from renewable generators |
-| 8 | `VM` | p.u. - 1.0 | Voltage magnitude (mean-centered) |
-| 9 | `VA` | radians | Voltage angle |
-| 10 | `DEGREE` | normalized | Bus degree (number of connected lines / max degree) |
+- **Leakage prevention (`configs/data_generation.yaml`):** In `--task opf`, `include_pmu`, `include_slack`, and `include_dispatch` are all `false`, so the model only observes pre-dispatch loads, renewable forecasts, topology, limits, and costs.
+- **Strict validity filtering (`strict_limits: true`):** Timesteps that fail convergence or violate voltage/angle limits are marked invalid and excluded from training/evaluation.
 
-The first 8 features have zero-mean Gaussian sensor noise added during data generation (`voltage_error_std = 0.005`, `power_error_std = 0.01`, `angle_error_std = 0.02`).
+### Load, Renewable Profiles & Configuration Switching
 
-### Target Vector
+- **Load:** 24-hour camel demand curve (morning peak 9:00, evening peak 18:00) with ±5% random perturbation.
+- **Solar & Wind:** Diurnal bell-curve (solar) and night-peaking coastal curve (wind) modulated by seasonal variation and a 4-state first-order Markov weather chain (`Clear/Partly Cloudy/Cloudy/Storm` and `Calm/Breezy/Windy/Storm`).
+- **Configuration switching (`configuration_rate = 0.10`):** Radial grids close a tie-line and open a loop line; meshed grids open/reroute lines along cycles via `networkx.cycle_basis()`. Every unique topology's $Y_{\text{bus}}$ and exact $\pi$-model branch admittances `branch_y` are saved.
 
-Each bus has a 10-dimensional target vector containing the ground-truth power flow solution from pandapower (indices 0–7 mirror the feature power columns, indices 8–9 are voltage magnitude deviation and angle). The GNN predicts only indices 8 and 9.
+### Preprocessing & Per-Task Layout
 
-### Load and Renewable Profiles
-
-#### Load Profile
-
-A 24-hour "Camel" demand shape. Each hour maps to a scaling factor (0–1):
-
-```text
-Hour:   0     1     ...   9    10    ...   18    19    ...   23
-Scale:  0.40  0.35  ...  0.90  0.88  ...  1.00  0.98  ...  0.50
-```
-
-The profile has two peaks: a morning peak around 9:00–10:00 and an evening global peak at 18:00. A ±5% uniform random perturbation is applied per timestep.
-
-#### Solar Profile
-
-A bell-curve peaking at 12:00 (noon), modulated by a seasonal factor and a stochastic weather model:
-
-$$P_{\text{solar}}(h) = P_{\text{base}}(h) \cdot \text{cloud factor} \cdot \text{season factor}$$
-
-- `season_factor = 0.85 + 0.15 · sin(2π · (day - 80) / 365)`, peaking around the summer solstice.
-- `cloud_factor` is sampled from a weather-state-dependent range:
-
-| Weather State   | Cloud Factor Range |
-|-----------------|--------------------|
-| Clear           | [0.90, 1.00]       |
-| Partly Cloudy   | [0.35, 0.85]       |
-| Cloudy          | [0.08, 0.35]       |
-| Storm           | [0.00, 0.08]       |
-
-#### Wind Profile
-
-A night-peaking coastal profile. Wind output is highest at night (hours 0–4, 20–23) and lowest around midday (hours 11–13). The output is modulated by a weather state:
-
-| Weather State | Wind Speed Range |
-|---------------|------------------|
-| Calm          | [0.00, 0.20]     |
-| Breezy        | [0.20, 0.55]     |
-| Windy         | [0.55, 0.90]     |
-| Storm         | [0.85, 1.00]     |
-
-#### Weather Model
-
-Weather evolves over time using a first-order Markov chain with separate transition matrices for solar and wind states. For example, the solar transition matrix:
-
-```text
-From \ To       Clear   Partly   Cloudy  Storm
-Clear           0.65    0.30     0.05    0.00
-Partly Cloudy   0.25    0.45     0.25    0.05
-Cloudy          0.10    0.30     0.50    0.10
-Storm           0.00    0.10     0.40    0.50
-```
-
-#### Renewable Reactive Power
-
-Renewable inverters provide reactive power support based on local voltage:
-- If `V < 0.98 p.u.`: inject positive Q (capacitive) proportional to the voltage deficit.
-- If `V > 1.02 p.u.`: absorb Q (inductive) proportional to the voltage excess.
-- Maximum reactive output: `Q_max = 0.33 · P`.
-
-### Configuration Switching
-
-The data generator simulates grid reconfiguration events (switching), where tie-lines are closed and other lines are opened to reroute power flow while maintaining connectivity.
-
-**Radial grids (Case 33):** The network includes pre-defined tie-lines that are normally open. During a switching event, the system closes a randomly selected tie-line, identifies the resulting loop via `networkx.cycle_basis()`, and then opens a different line within that loop.
-
-**Meshed grids (Case 57, 118):** These networks do not have designated tie-lines. The code first identifies a cycle in the existing graph and opens one line to create a "virtual" tie-line, then proceeds with the standard switching procedure.
-
-The probability of a switching event at each timestep is controlled by `configuration_rate` in `configs/data_generation.yaml` (default: 10%).
-
-For each unique topology encountered during simulation, the Ybus matrix is recomputed and stored. Topology states are tracked via integer IDs:
-- `topology_id = 0` → base topology (no switching)
-- `topology_id = k > 0` → the `k`-th unique switching configuration
-
-### Preprocessing
-
-The preprocessing script (`scripts/preprocess_data.py`):
-
-1. Loads raw `.npy` files from `data/raw/<case>/` (concatenates all renewable fraction runs).
-2. Applies per-unit normalization using the case-specific `S_base`.
-3. Splits the data chronologically (70% train / 15% validation / 15% test).
-4. Saves PyTorch tensors to `data/prep/<case>/`:
-   - `train_features.pt`, `val_features.pt`, `test_features.pt`
-   - `train_targets.pt`, `val_targets.pt`, `test_targets.pt`
-   - `train_topology_ids.pt`, `val_topology_ids.pt`, `test_topology_ids.pt`
-   - `ybus_base.pt`, `ybus_contingencies.pt`, `ybus_contingency_timesteps.pt`
-   - `adjacency.pt`, `branch_from.pt`, `branch_to.pt`, `branch_max_s_pu.pt`
-   - `normalization.json` (stores `S_base`, `max_degree`, and split sizes)
+`scripts/preprocess_data.py --task <pf|opf> --case <33|57|118>` concatenates renewable fractions, normalizes by `S_base`, splits chronologically (**70% train / 15% val / 15% test** per fraction segment), and writes PyTorch tensors to `data/prep/<task>/<case>/`, including `ybus_base.pt`, `ybus_contingencies.pt`, `branch_y.pt`, `test_objective.pt`, `test_segment_ids.pt`, `test_valid.pt`, and `normalization.json`.
 
 ---
 
@@ -364,213 +232,144 @@ The preprocessing script (`scripts/preprocess_data.py`):
 ```text
 .
 ├── configs/
-│   ├── data_generation.yaml      # Data simulation parameters
-│   └── training.yaml             # Model, training, and evaluation settings
+│   ├── data_generation.yaml          # Per-task PF & OPF simulation parameters
+│   ├── training.yaml                 # GridModel, physics loss, trainer & eval config
+│   └── warmstart.yaml                # Warm-start benchmark defaults
 ├── data/
-│   ├── raw/                      # Raw .npy from pandapower simulations
-│   └── prep/                     # Normalized PyTorch tensors
+│   ├── scenarios/<case>/             # Shared cached demand/renewable/switching scenarios
+│   ├── raw/<task>/<case>/            # Raw .npy labels and data quality audits (pf | opf)
+│   └── prep/<task>/<case>/           # Normalized PyTorch tensors & normalization.json
+├── docs/
+│   ├── revision_log.md               # Peer-review revision tracking log
+│   ├── setup_guide.md                # Environment, CUDA & W&B setup guide
+│   ├── warmstart_benchmark.md        # Warm-start theory & protocol
+│   ├── mosoa.md                      # MoSOA hyperparameter optimization guide
+│   └── pandapower/                   # Pandapower PF/OPF reference notes
 ├── scripts/
-│   ├── generate_data.py          # Data generation (pandapower simulation)
-│   ├── preprocess_data.py        # Normalization and train/val/test splitting
-│   ├── generate_benchmark_states.py  # Canonical warm-start benchmark state export
-│   ├── train.py                  # Model training with Lightning + W&B
-│   ├── evaluate.py               # Benchmark evaluation (accuracy, physics, speed)
-│   ├── analyze_uncertainty.py    # Test-Time Augmentation uncertainty analysis
-│   ├── benchmark_ws_speed.py     # Warm-start speed benchmark
-│   ├── benchmark_ws_feasibility.py  # Warm-start feasibility benchmark
-│   ├── benchmark_ws_rescue.py    # Warm-start rescue benchmark
-│   └── animate_grid_dynamics.py  # Grid topology animation
+│   ├── generate_data.py              # PF / OPF scenario labeling & raw data plots
+│   ├── preprocess_data.py            # Per-task normalization, splits & prep plots
+│   ├── generate_topology_shift.py    # Unseen-topology OOD test set generator
+│   ├── train.py                      # Model training (supports --task, --keep-existing)
+│   ├── evaluate.py                   # Accuracy, physics gap & classical solver benchmarks
+│   ├── analyze_uncertainty.py        # Test-Time Augmentation spatial/temporal uncertainty
+│   ├── benchmark_warmstart.py        # Unified PF/OPF warm-start & Predict-then-Repair
+│   ├── run_ablation.py               # Systematic component ablation (+ optional warm-start)
+│   ├── benchmark_stress.py           # Renewable variability & extreme-load stress tests
+│   ├── loss_sensitivity.py           # Physics loss-weight (lambda) sensitivity sweep
+│   ├── plot_opf_defense.py           # 7 defense figures + 3 dedicated cost charts (OPF & PF)
+│   ├── quick_compare.py              # Multi-seed rapid model comparison & shift eval
+│   ├── hybrid_compare.py             # PF vs. OPF hybrid label & chained repair study
+│   └── cost_table.py                 # Computational cost & break-even table builder
 ├── src/
-│   ├── constants.py              # Feature indices, physical constants, load profiles
+│   ├── constants.py                  # 20 feature indices, SYSTEM_PHYSICS, load/ren profiles
 │   ├── benchmarks/
-│   │   ├── warm_start_evaluator.py   # Solver-in-the-loop warm-start evaluator
-│   │   ├── warmstart_protocol.py     # Shared method/rule definitions
-│   │   ├── benchmark_state.py        # Canonical benchmark state schema
-│   │   ├── benchmark_dataset.py      # JSONL save/load for benchmark states
-│   │   ├── state_builder.py          # Conversion from tensors to canonical states
-│   │   ├── speed_runtime.py          # Runtime adapter for speed benchmark
-│   │   ├── speed_runner.py           # Speed benchmark aggregation runner
-│   │   ├── feasibility_runtime.py    # Runtime adapter for feasibility benchmark
-│   │   ├── feasibility_runner.py     # Feasibility benchmark aggregation runner
-│   │   ├── rescue_runtime.py         # Runtime adapter for rescue benchmark
-│   │   │                              # (flat-fail candidate gate)
-│   │   └── rescue_runner.py          # Rescue benchmark aggregation runner
+│   │   └── opf_warmstart.py          # Interiorized PIPS OPF warm-start solver wrapper
 │   ├── models/
-│   │   ├── __init__.py           # Model registry
-│   │   ├── gcn.py                # Model 1: StandardGCN
-│   │   ├── dynamic_gcn.py        # Model 2: DynamicGCN
-│   │   ├── pi_gcn.py             # Model 3: PIGCN
-│   │   ├── pi_gclstm.py         # Model 4: PIGCLSTM
-│   │   ├── pi_gcgru.py          # Model 5: PIGCGRU
-│   │   ├── pi_resnet_gclstm.py  # Model 6: PIResnetGCLSTM
-│   │   ├── pi_resnet_gcgru.py   # Model 7: PIResnetGCGRU
-│   │   ├── layers.py            # ResidualGCNBlock, adjacency normalization
-│   │   ├── physics_loss.py      # PhysicsLoss (3 ACOPF constraints)
-│   │   └── data_module.py       # Lightning DataModule (spatial and temporal)
+│   │   ├── __init__.py               # Preset registry (10 presets + GridModel)
+│   │   ├── base.py                   # Unified GridModel & all named presets
+│   │   ├── layers.py                 # ResidualGCNBlock & admittance graph utilities
+│   │   ├── physics_loss.py           # Differentiable AC physics loss (exact pi-model)
+│   │   └── data_module.py            # Task-aware spatial/temporal Lightning DataModule
 │   ├── processing/
-│   │   ├── topology.py           # Network loading, switching, Ybus computation
-│   │   ├── profiles.py           # Load/solar/wind profiles, weather model
-│   │   └── validation.py         # Power flow input/output validation
-│   └── visualization/
-│       ├── plot_benchmarks.py     # Accuracy, physics gap, efficiency plots
-│       ├── plot_uncertainty.py    # Spatial and temporal uncertainty maps
-│       ├── plot_data_profile.py   # Load/generation profile visualization
-│       ├── plot_switching_heatmap.py
-│       └── ...                    # Additional plotting modules
+│   │   ├── cases.py                  # Unified IEEE 33/57/118 network loader
+│   │   ├── features.py               # 20-feature builder & OPF leakage masking
+│   │   ├── labelers.py               # AC-PF (NR) & AC-OPF (PIPS) scenario labelers
+│   │   ├── scenarios.py              # Shared scenario caching
+│   │   ├── topology.py               # Switching & exact Ybus / branch_y extraction
+│   │   └── validation.py             # Physical validity checks
+│   └── visualization/                # Raw, prep, training, benchmark, uncertainty plots
 ├── tests/
-│   ├── test_models.py            # Unit tests for all 7 model architectures
-│   ├── test_data_physics.py      # Physics validation of generated data
-│   ├── test_preprocessing.py     # Normalization and splitting tests
-│   ├── test_topology.py          # Switching event verification
-│   ├── test_evaluation.py        # Evaluation pipeline tests
-│   ├── test_training_e2e.py      # End-to-end training smoke tests
-│   ├── test_warmstart_protocol.py
-│   ├── test_benchmark_state.py
-│   ├── test_benchmark_dataset.py
-│   ├── test_state_builder.py
-│   ├── test_benchmark_metrics.py
-│   ├── test_speed_runtime.py
-│   ├── test_speed_runner.py
-│   ├── test_feasibility_runtime.py
-│   ├── test_feasibility_runner.py
-│   ├── test_rescue_runtime.py
-│   └── test_rescue_runner.py
-├── reports/                      # Generated plots and CSVs
-├── logs/                         # Pipeline execution logs
-├── Makefile                      # Convenience targets for all pipeline steps
-├── run_pipeline.sh               # Parallel execution of all cases
-├── verify_setup.sh               # Quick end-to-end validation
+│   ├── test_models.py                # Preset & GridModel architecture unit tests
+│   ├── test_physics_loss.py          # Exact pi-model physics loss tests
+│   ├── test_data_physics.py          # Generated data physical validity tests
+│   ├── test_warmstart_e2e.py         # PF/OPF warm-start & interiorization tests
+│   ├── test_revision_e2e.py          # Reviewer-revision end-to-end verification suite
+│   └── ...                           # Topology, preprocessing, evaluation tests
+├── reports/<task>/                   # data, training, evaluation, uncertainty, warmstart,
+│                                     # ablation, stress, cost, defense_figures
+├── Makefile
+├── run_pipeline.sh
 ├── requirements-cpu.txt
-└── requirements-gpu.txt
+├── requirements-gpu.txt
+└── requirements-lock.txt
 ```
 
 ---
 
 ## Installation
 
-For a comprehensive step-by-step setup guide including virtual environments, CUDA, Weights & Biases configuration, and troubleshooting, please refer to the [Setup Guide](docs/setup_guide.md).
+For detailed setup instructions (CUDA, W&B, troubleshooting), see [docs/setup_guide.md](docs/setup_guide.md).
 
 ### Prerequisites
-
-- Python 3.12 (revised results produced with 3.12.3; exact versions in `requirements-lock.txt`)
-- CUDA 12.x (for GPU training; CPU-only is supported)
+- Python **3.12** (exact tested environment in `requirements-lock.txt`)
+- CUDA 12.x (optional; CPU-only is fully supported)
 
 ### Setup
 
 ```bash
-# Clone the repository
-git clone https://github.com/<your-org>/spatio_temporal_nn.git
-cd spatio_temporal_nn
+git clone https://github.com/MajidMalori/Optimal-Power-Flow-Prediction-Using-Physics-Informed-Spatiotemporal-Graph-Neural-Network-.git
+cd Optimal-Power-Flow-Prediction-Using-Physics-Informed-Spatiotemporal-Graph-Neural-Network-
 
-# Create a virtual environment
 python -m venv .venv
-source .venv/bin/activate
+source .venv/bin/activate          # Linux/macOS
+# .\.venv\Scripts\Activate.ps1     # Windows PowerShell
 
-# Install dependencies
-pip install -r requirements-gpu.txt   # For GPU (CUDA 12.x)
+pip install -r requirements-gpu.txt   # GPU (CUDA 12.x)
 # or
-pip install -r requirements-cpu.txt   # For CPU-only
+pip install -r requirements-cpu.txt   # CPU-only
 ```
-
-### Key Dependencies
-
-| Package | Version | Purpose |
-|---------|---------|---------|
-| PyTorch | 2.10.0 | Tensor computation and autograd |
-| PyTorch Geometric | 2.7.0 | GCNConv and graph utilities |
-| Lightning | 2.6.1 | Training loop, callbacks, logging |
-| pandapower | ≥2.14.0 | Power flow simulation and IEEE test cases |
-| Weights & Biases | 0.25.0 | Experiment tracking |
-| NetworkX | (via pandapower) | Cycle detection for switching |
 
 ---
 
 ## Usage
 
-### Quick Start
+### End-to-End Pipeline (OPF & PF)
 
-Run the sanity check to verify the full pipeline works end-to-end with minimal data (24 timesteps, 1 epoch):
-
-```bash
-bash verify_setup.sh
-```
-
-### Individual Pipeline Steps
+Pass `--task opf` (AC Optimal Power Flow) or `--task pf` (AC Power Flow) to every script:
 
 ```bash
-# 1. Generate data (10,008 timesteps for Case 33)
-python scripts/generate_data.py --case 33 --timesteps 10008
+MODELS="StandardGCN,DynamicGCN,PIGCN,PIGCLSTM,PIGCGRU,PIResnetGCLSTM,PIResnetGCGRU,MLP,PIMLP"
 
-# 2. Preprocess (normalize and split)
-python scripts/preprocess_data.py --case 33
+# 1. Generate labeled scenarios (e.g., case33 OPF)
+python scripts/generate_data.py --task opf --case 33 --timesteps 336
 
-# 3. Train all 7 models
-python scripts/train.py --case 33 --models all
+# 2. Preprocess into normalized per-task tensors
+python scripts/preprocess_data.py --task opf --case 33
 
-# 4. Evaluate (benchmark against classical solvers)
-python scripts/evaluate.py --case case33
+# 3. Train all 9 models (use --keep-existing when adding models to an existing run)
+python scripts/train.py --task opf --case 33 --epochs 30 --models $MODELS
 
-# 5. Uncertainty analysis (Test-Time Augmentation)
-python scripts/analyze_uncertainty.py --case case33
+# 4. Evaluate accuracy, physics gap, and classical solver speed
+python scripts/evaluate.py --task opf --case 33 --model $MODELS
+
+# 5. Test-Time Augmentation uncertainty analysis
+python scripts/analyze_uncertainty.py --task opf --case 33 --model $MODELS
 ```
 
-### Parallel Pipeline Execution
-
-The `run_pipeline.sh` script runs all three cases (33, 57, 118) simultaneously in isolated background processes:
+### Warm-Start, Ablation, Stress & Cost Benchmarks
 
 ```bash
-bash run_pipeline.sh
+# 6. Solver-in-the-loop warm-start & Predict-then-Repair benchmark
+python scripts/benchmark_warmstart.py --task opf --case 33 --models $MODELS --samples 20 --trials 1
+
+# 7. Systematic component ablation (full vs. no_physics, no_recurrent, no_residual, static_graph)
+python scripts/run_ablation.py --task opf --case 33 --seeds 0 --epochs 20 --warmstart --ws-samples 15
+
+# 8. Renewable variability & extreme-load stress benchmark
+python scripts/benchmark_stress.py --task opf --case 33 --models $MODELS
+
+# 9. Physics loss-weight sensitivity sweep (optional)
+python scripts/loss_sensitivity.py --task opf --case 33 --epochs 20
 ```
 
-Configuration is controlled by flags at the top of the script:
+### Defense & Cost Figure Generation
+
+Generates all 7 publication-grade defense figures in `reports/<task>/defense_figures/<case>/` **plus** 3 dedicated cost charts (`cost_breakeven.png`, `upfront_cost_breakdown.png`, `per_solve_time_comparison.png`) in `reports/<task>/cost/<case>/`:
 
 ```bash
-# Case Selection
-DO_CASE_33=true
-DO_CASE_57=true
-DO_CASE_118=true
-
-# Execution Controls
-DO_GENERATE=true
-DO_PREPROCESS=true
-DO_TRAIN=true
-DO_EVALUATE=true
-DO_UNCERTAINTY=true
-
-# Cleanup Controls (run before pipeline starts)
-DO_CLEAN_REPORTS=true
-DO_CLEAN_LOGS=true
-DO_CLEAN_WANDB=true
-DO_CLEAN_RAW_DATA=false       # Caution: regeneration is slow
-DO_CLEAN_PROCESSED_DATA=true
+python scripts/plot_opf_defense.py --task opf --case 33
+python scripts/plot_opf_defense.py --task pf --case 33
 ```
-
-### Makefile Reference
-
-| Target | Description |
-|--------|-------------|
-| `make gen-33` | Generate 96-timestep data for Case 33 |
-| `make gen-full` | Generate 10,008-timestep data for all cases |
-| `make prep-33` | Preprocess Case 33 data |
-| `make train-33` | Train all models on Case 33 |
-| `make eval-33` | Run benchmark evaluation for Case 33 |
-| `make unc-33` | Run uncertainty analysis for Case 33 |
-| `make full-33` | Full pipeline: generate → preprocess → test → train → evaluate → uncertainty |
-| `make full-test` | Full pipeline for all cases (sequential) |
-| `make test` | Run all pytest tests |
-| `make test-fast` | Run tests, stop on first failure |
-| `make clean-all` | Remove all generated data, logs, reports, and caches |
-| `make clean-training` | Remove only logs, checkpoints, and W&B data |
-| `make clean-reports` | Remove only report directories |
-| `make sync` | Upload offline W&B runs to the cloud |
-| `make gen-bench-33` | Build canonical benchmark states for Case 33 |
-| `make ws-speed-33` | Run warm-start speed benchmark on Case 33 |
-| `make ws-feas-33` | Run warm-start feasibility benchmark on Case 33 |
-| `make ws-rescue-33` | Run warm-start rescue benchmark on Case 33 |
-| `make ws-all-33` | Full warm-start benchmark pipeline for Case 33 |
-| `make ws-all-57` | Full warm-start benchmark pipeline for Case 57 |
-| `make ws-all-118` | Full warm-start benchmark pipeline for Case 118 |
-| `make ws-smoke-33` | 5-sample smoke test for warm-start benchmarks |
 
 ---
 
@@ -580,305 +379,64 @@ DO_CLEAN_PROCESSED_DATA=true
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
-| `time_steps` | 10008 | Number of simulation timesteps |
-| `renewable_fractions_to_run` | [0.0, 0.2, 0.4, 0.6, 0.8, 1.0] | Renewable penetration levels to simulate |
-| `configuration_rate` | 0.10 | Probability of a switching event per timestep |
-| `voltage_error_std` | 0.005 | Std. dev. of Gaussian noise on voltage measurements |
-| `power_error_std` | 0.01 | Std. dev. of Gaussian noise on power measurements |
-| `angle_error_std` | 0.02 | Std. dev. of Gaussian noise on angle measurements |
-| `pmu_coverage` | 0.3 | Fraction of buses with PMU-quality measurements |
-| `max_energy_utilization_coeff` | 0.98 | Maximum renewable capacity utilization |
-| `solar_weather_weights` | [0.3, 0.4, 0.25, 0.05] | Initial weather state probabilities for solar |
-| `wind_weather_weights` | [0.15, 0.45, 0.30, 0.10] | Initial weather state probabilities for wind |
+| `task` | `"pf"` | Default task (`pf` or `opf`; override via `--task`) |
+| `time_steps` | `2880` | Default simulation timesteps per renewable fraction |
+| `renewable_fractions_to_run` | `[0.0, 0.2, 0.4, 0.6, 0.8, 1.0]` | Renewable penetration levels |
+| `configuration_rate` | `0.10` | Per-timestep switching probability |
+| `strict_limits` | `true` | Reject steps breaking voltage/angle bounds |
+| `pmu_coverage` | `0.3` | PMU bus observability fraction (PF mode only) |
+| `voltage_error_std` / `power_error_std` / `angle_error_std` | `0.005` / `0.01` / `0.02` | Gaussian sensor noise std |
 
 ### `configs/training.yaml`
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
-| `batch_size` | 32 | Training batch size |
-| `seq_len` | 4 | Sequence length for spatiotemporal models |
-| `in_channels` | 11 | Number of input features per bus |
-| `out_channels` | 2 | Number of outputs per bus (Vm deviation, Va) |
-| `gcn_hidden` | 64 | Hidden dimension for GCN layers |
-| `lstm_hidden` / `gru_hidden` | 64 | Hidden dimension for recurrent layers |
-| `num_layers` | 4 | Number of GCN layers or Residual blocks |
-| `learning_rate` | 0.001 | Initial learning rate for Adam |
-| `lr_patience` | 10 | Epochs before reducing learning rate |
-| `lr_factor` | 0.5 | Learning rate reduction factor |
-| `max_epochs` | 200 | Maximum training epochs |
-| `seed` | 42 | Random seed for reproducibility |
-| `lambda_power_balance` | 0.1 | Weight for power balance physics loss |
-| `lambda_voltage_limit` | 0.01 | Weight for voltage limit physics loss |
-| `lambda_branch_capacity` | 0.01 | Weight for branch capacity physics loss |
-| `solver_trials` | 3 | Number of speed trials per classical solver |
-| `num_tta_samples` | 10 | Test-Time Augmentation samples for uncertainty |
-| `tta_noise_scale` | 0.05 | Proportional noise scale for TTA (5%) |
+| `batch_size` / `seq_len` | `32` / `4` | Mini-batch size and spatiotemporal sequence length |
+| `in_channels` | `20` | Input features per bus (auto-synced from `normalization.json`) |
+| `gcn_hidden` / `lstm_hidden` / `gru_hidden` | `64` | Hidden layer widths |
+| `num_layers` | `4` | GCN layers or Residual blocks |
+| `global_context` / `edge_weights` / `jk` | `true` / `"admittance"` / `true` | GCN architectural enhancements |
+| `node_embedding` / `target_norm` | `16` / `"per_bus"` | Per-bus embeddings and standardized per-bus targets |
+| `learning_rate` / `max_epochs` | `0.001` / `100` | Adam LR and default max epochs |
+| `early_stopping.monitor` | `"val_data_loss"` | Fair data-only model selection criterion |
+| `lambda_power_balance` / `lambda_voltage_limit` / `lambda_branch_capacity` | `0.1` / `0.01` / `0.01` | Physics penalty weights |
 
 ---
 
-## Evaluation and Benchmarking
-
-The evaluation script (`scripts/evaluate.py`) benchmarks each trained model on the held-out test set along three axes:
-
-1. **Prediction Accuracy:** MAE for voltage magnitude and voltage angle against the pandapower ground truth.
-2. **Physical Feasibility:** Constraint satisfaction rates for active power balance (P), reactive power balance (Q), voltage limits (V), and branch capacity (S). A 0.5% tolerance is used for power balance.
-3. **Computational Efficiency:** Inference speed compared to four classical `pandapower` solvers:
-   - Newton-Raphson (NR)
-   - Newton-Raphson + Iwamoto multiplier (NRI)
-   - Gauss-Seidel (GS)
-   - Backward/Forward Sweep (BFS, radial grids only)
-
-The uncertainty analysis (`scripts/analyze_uncertainty.py`) uses Test-Time Augmentation (TTA) by injecting 5% proportional Gaussian noise into load and renewable power features. Inference is then repeated `num_tta_samples` times, and the variance of these predictions across the augmented inputs is used to measure how sensitive the model is to input perturbations.
-
-Results are saved to `reports/benchmarks/<case>/` and `reports/uncertainty/<case>/`.
-
----
-
-## Warm-Start Benchmark Suite
-
-For a detailed mathematical and theoretical introduction, including our warm-start paradigm (soft physical constraints vs. hard numerical projections), convergence bounds, dynamic topology adaptability, and PMU noise reconstruction, see the full [Warm-Start Benchmark Documentation](docs/warmstart_benchmark.md).
-
-This benchmark suite evaluates a specific scientific question:
-
-**Does a learned voltage initializer place Newton-Raphson closer to the convergence region, thereby improving convergence speed, physical quality of converged solutions, and recovery on difficult operating points?**
-
-The design is solver-in-the-loop and mirrors operational usage: at each timestep, the neural initializer and Newton-Raphson receive the same network state.
-
-### Problem Formulation
-
-At timestep `t`, define the grid state:
-
-$$s_t = (G_t, P_t, Q_t, \xi_t)$$
-
-where:
-- `G_t` is active topology (graph, line statuses),
-- `P_t, Q_t` are active/reactive injections from load/gen/renewables,
-- `ξ_t` represents measurement context (noise, PMU sparsity, missingness pattern where applicable).
-
-The initializer predicts bus voltage magnitude and angle:
-
-$$\hat{x}_t = (\hat{V}_{m,t}, \hat{\theta}_t)$$
-
-The AC power-flow solver then solves:
-
-$$F(x_t; s_t) = 0$$
-
-with one of three initialization schemes:
-- flat start (`init="flat"`),
-- DC start (`init="dc"`),
-- neural warm-start (`init="results"` using `\hat{x}_t`).
-
-### Operational Consistency Requirement
-
-For each sample, the same canonical state is used in both paths:
-
-1. **Neural path:** `s_t -> \hat{x}_t`
-2. **NR path:** `s_t + init -> x_t^*` (if converged)
-
-This prevents hidden confounders and ensures performance differences come from initialization quality, not data mismatch.
-
-### Canonical State Representation
-
-Benchmark states are exported to:
-
-```text
-data/benchmark/<case>/states.jsonl
-```
-
-Each state stores:
-- identity: `sample_id`, `case_name`, `timestep`
-- scenario metadata: `renewable_fraction`, `topology_id`
-- per-bus feature tensor (`features`) matching model input schema
-- active edges (`active_edges`) used to reconstruct line on/off statuses
-- auxiliary metadata (`metadata`)
-
-### Realism Assumptions Carried from Data Pipeline
-
-Benchmark states are intended to preserve the same realism used for model-facing data:
-- renewable penetration scheduling (`0.0 ... 1.0`),
-- topology switching / contingencies,
-- measurement noise assumptions,
-- PMU-coverage driven observability assumptions,
-- preprocessing-compatible feature layout.
-
-This is the core reason the benchmark state builder is separated from training code but aligned with the same data conventions.
-
-### Benchmark Pillars
-
-#### 1) Speed (`scripts/benchmark_ws_speed.py`)
-
-For each state, run all three initializations and record:
-- convergence flag,
-- solve time (ms),
-- iterations to convergence.
-
-Reported statistics include:
-- per-method mean runtime,
-- per-method mean iterations,
-- success rate,
-- warm-start speedup relative to flat start.
-
-#### 2) Feasibility (`scripts/benchmark_ws_feasibility.py`)
-
-Feasibility is evaluated on each method's own converged network result (`flat`, `dc`, `warmstart` separately).
-
-Validation checks include:
-- voltage magnitude limits,
-- angle and loading plausibility,
-- slack/generator/inverter-related operational checks from `validation.py`.
-
-Case-specific voltage limits follow `SYSTEM_PHYSICS`:
-- `case33`: `[0.85, 1.15]` p.u.
-- `case57`: `[0.90, 1.10]` p.u.
-- `case118`: `[0.90, 1.10]` p.u.
-
-#### 3) Rescue (`scripts/benchmark_ws_rescue.py`)
-
-Rescue candidates are defined by **flat-start failure**:
-1. run flat first,
-2. if flat converges, sample is excluded from rescue pool,
-3. if flat fails, evaluate recovery under DC and warm-start on that same state.
-
-This yields a direct answer to: *on hard cases, does warm-start recover more often than classical initialization?*
-
-### Metric Definitions
-
-For `T` evaluated states, let `CT_t^{flat}` and `CT_t^{ws}` be solve times for flat and warm-start:
-
-$$\text{Speedup}_{ws/flat} = \frac{\frac{1}{T}\sum_{t=1}^T CT_t^{flat}}{\frac{1}{T}\sum_{t=1}^T CT_t^{ws}}$$
-
-Feasibility rate:
-
-$$\text{Feasibility Rate}(\%) = \frac{n_f}{n_r} \times 100$$
-
-Constraint satisfaction rate:
-
-$$\text{Constraint Satisfaction}(\%) = \frac{n_s}{n_c} \times 100$$
-
-where:
-- `n_f`: feasible solutions,
-- `n_r`: total evaluated solutions,
-- `n_s`: satisfied constraints,
-- `n_c`: total constraints assessed.
-
-Rescue recovery rate (for each method `m` in `{dc, warmstart}`):
-
-$$\text{Recovery Rate}_m(\%) = \frac{n_{rec,m}}{n_{cand}} \times 100$$
-
-where:
-- `n_cand`: number of flat-failed rescue candidates,
-- `n_rec,m`: number of candidates recovered by method `m`.
-
-### End-to-End Runbook
-
-#### Case-specific full run
-
-```bash
-make ws-all-33
-make ws-all-57
-make ws-all-118
-```
-
-#### Fast smoke validation (recommended before full runs)
-
-```bash
-make ws-smoke-33
-```
-
-#### Stepwise manual execution
-
-```bash
-# 1) Build benchmark states
-make gen-bench-33
-
-# 2) Speed benchmark
-make ws-speed-33
-
-# 3) Feasibility benchmark
-make ws-feas-33
-
-# 4) Rescue benchmark
-make ws-rescue-33
-```
-
-### Output Artifacts
-
-```text
-reports/warmstart/
-├── speed/<case>/
-│   ├── <case>_speed_records.json
-│   └── <case>_speed_summary.json
-├── feasibility/<case>/
-│   ├── <case>_feasibility_records.json
-│   └── <case>_feasibility_summary.json
-└── rescue/<case>/
-    ├── <case>_rescue_records.json
-    └── <case>_rescue_summary.json
-```
-
-### Reproducibility Notes
-
-- Keep the same prepared dataset version for state generation and benchmarking.
-- Compare methods on the exact same canonical states per case.
-- Run smoke targets before long runs to validate environment and paths.
-- Record Python version and dependency set when reporting benchmark results.
+## Evaluation, Warm-Start & Predict-then-Repair
+
+`scripts/benchmark_warmstart.py` evaluates every model on the **exact same rebuilt test scenarios** (verified against stored labels before timing):
+
+- **AC-PF (`--task pf`):** Compares `flat`, `dc`, and `learned` neural warm-starts for Newton-Raphson (`pp.runpp`).
+- **AC-OPF (`--task opf`):** Compares classical `flat`, `pf`, and `dcopf` starts against:
+  - **Learned OPF Warm-Start (`learned`):** Passes neural predictions into PIPS with **interiorized primal clamping** (`interior_margin = 0.05` in `src/benchmarks/opf_warmstart.py`) so starting points stay strictly inside inequality bounds for barrier-method convergence.
+  - **Predict-then-Repair (`repair`):** Fixes predicted generator dispatch/voltages and runs a single fast Newton-Raphson AC power flow, checking voltage, thermal, and generator P/Q feasibility and cost optimality gap vs. exact AC-OPF.
+- **Reported Metrics (`summary.csv`, `summary_by_frac.csv`, `samples.csv`):** Convergence rate (±95% CI), solver iterations (±95% CI), paired Wilcoxon signed-rank test vs. flat start (`p_iter_vs_flat`), median solve time (ms), neural inference overhead (`infer_ms`), median per-sample speedup vs. flat start, **pre-solve vs. post-solve voltage CSR**, cost optimality gap (%), and computational break-even solves (`cost.csv`).
 
 ---
 
 ## Hyperparameter Optimization (MoSOA)
 
-This repository includes a next-generation population-based metaheuristic optimizer called the **Modified Seagull Optimization Algorithm (MoSOA)**, developed specifically to handle high-dimensional, non-convex hyperparameter landscapes for physics-informed spatiotemporal models.
-
-For the mathematical definition of the four core modifications, the complete position update cycle, and comparative benchmark results against PSO, GWO, and other algorithms, please refer to the [MoSOA HPO Documentation](docs/mosoa.md).
-
-### HPO Runbook
-
-You can run the optimization benchmarks and ablation studies using the following convenience targets:
-
-```bash
-make math          # Benchmark MoSOA vs. standard optimizers on math functions (F1-F23)
-make pert          # Run MoSOA perturbation ablation studies
-make tune-math     # Run mathematical HPO tuning
-make tune-33       # Run hyperparameter optimization for Case 33 PISTGNNs
-make landscapes    # Generate 3D mathematical landscape visualization plots
-```
+The repository also includes the **Modified Seagull Optimization Algorithm (MoSOA)** for hyperparameter search. See [docs/mosoa.md](docs/mosoa.md) for the mathematical formulation and `Makefile` targets (`make math`, `make tune-33`, `make landscapes`).
 
 ---
 
 ## Testing
 
 ```bash
-make test              # Run all tests
-make test-fast         # Stop on first failure
-make test-physics      # Data physics validation only
-make test-models       # Model architecture tests only
-make test-topology     # Switching event verification
-make test-e2e          # End-to-end training smoke test
-make test-preprocessing # Normalization and splitting tests
+pytest                          # Run the full test suite
+pytest tests/test_models.py     # Unit tests for all presets and GridModel
+pytest tests/test_physics_loss.py
+pytest tests/test_warmstart_e2e.py
+pytest tests/test_revision_e2e.py
 ```
-
-The test suite covers:
-- Forward pass shape checks for all 7 models
-- Physics loss computation correctness
-- Data generation output validation (voltage bounds, power balance)
-- Preprocessing normalization and split ratios
-- Topology switching event consistency (bus degree analysis)
-- End-to-end training loop (1 epoch smoke test)
 
 ---
 
 ## Experiment Tracking
 
-Training logs are managed by [Weights & Biases](https://wandb.ai/). By default, logging is in `offline` mode (fast, no network dependency). To sync offline runs to the cloud:
+Training logs are managed by [Weights & Biases](https://wandb.ai/) in `offline` mode by default (no network dependency). Sync offline runs later with `make sync`, or train live with `--online`:
 
 ```bash
-make sync
+python scripts/train.py --task opf --case 33 --models all --online
 ```
-
-To train with live cloud logging:
-
-```bash
-python scripts/train.py --case 33 --models all --online
-```
-
-Each training run is automatically tagged with the model name, case, and a unique session timestamp for easy filtering in the W&B dashboard.
