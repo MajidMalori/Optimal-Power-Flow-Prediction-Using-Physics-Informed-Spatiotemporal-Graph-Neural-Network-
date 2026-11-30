@@ -58,6 +58,32 @@ git pull origin main
 ### 1.6 Create & activate your Python environment (Choose Option A or Option B)
 
 #### Option A: Using `pyenv` + `pyenv-virtualenv` (pins exact Python 3.12.3 & auto-activates)
+If `pyenv` is not installed yet on Pop!_OS, install its build dependencies and `pyenv` first:
+
+```bash
+sudo apt update && sudo apt install -y curl build-essential libssl-dev zlib1g-dev libbz2-dev libreadline-dev libsqlite3-dev libncursesw5-dev xz-utils tk-dev libxml2-dev libxmlsec1-dev libffi-dev liblzma-dev
+```
+
+```bash
+curl https://pyenv.run | bash
+```
+
+Add `pyenv` to `~/.bashrc` and reload it:
+
+```bash
+echo 'export PYENV_ROOT="$HOME/.pyenv"' >> ~/.bashrc
+echo '[[ -d $PYENV_ROOT/bin ]] && export PATH="$PYENV_ROOT/bin:$PATH"' >> ~/.bashrc
+echo 'eval "$(pyenv init - bash)"' >> ~/.bashrc
+echo 'eval "$(pyenv virtualenv-init -)"' >> ~/.bashrc
+source ~/.bashrc
+```
+
+Verify `pyenv` is ready:
+
+```bash
+pyenv --version
+```
+
 If you previously created `.venv`, remove it first:
 
 ```bash
