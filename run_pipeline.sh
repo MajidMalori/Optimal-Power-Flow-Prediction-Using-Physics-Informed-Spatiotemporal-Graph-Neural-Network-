@@ -10,20 +10,23 @@ DO_CASE_33=true
 DO_CASE_57=true
 DO_CASE_118=true
 
-# Configurations
-TASK=pf                    # pf or opf: data, checkpoints and reports go under <task>/
-SAMPLES=2880               # time steps per renewable fraction (configs/data_generation.yaml)
-EPOCHS=30
-MODELS="all"
-# Environment variables to keep things clean
+# Configurations (can be overridden via env vars, e.g. TASK=opf bash run_pipeline.sh)
+TASK=${TASK:-opf}           # pf or opf: data, checkpoints and reports go under <task>/
+SAMPLES=${SAMPLES:-10000}   # 10,000 time steps per renewable fraction (60,000 total/case)
+EPOCHS=${EPOCHS:-25}
+MODELS=${MODELS:-"StandardGCN,DynamicGCN,PIGCN,PIGCLSTM,PIGCGRU,PIResnetGCLSTM,PIResnetGCGRU,MLP,PIMLP"}
+# Keep CPU thread count balanced when running 3 cases in parallel on 6-core/12-thread CPUs
+export OMP_NUM_THREADS=${OMP_NUM_THREADS:-4}
+export MKL_NUM_THREADS=${MKL_NUM_THREADS:-4}
 export WANDB_SILENT=true
+export WANDB_MODE=offline
 
 # Cleanup Controls (set to true to wipe before running)
-DO_CLEAN_REPORTS=true      # Wipe all reports
-DO_CLEAN_LOGS=true         # Wipe local training logs
-DO_CLEAN_WANDB=true        # Wipe wandb logs
+DO_CLEAN_REPORTS=false     # Set true to wipe reports before starting
+DO_CLEAN_LOGS=false        # Set true to wipe local training logs
+DO_CLEAN_WANDB=false       # Set true to wipe wandb logs
 DO_CLEAN_RAW_DATA=false    # Wipe raw datasets (caution: long re-generation)
-DO_CLEAN_PROCESSED_DATA=false# Wipe graph objects
+DO_CLEAN_PROCESSED_DATA=false
 
 # Pipeline Execution Controls
 DO_GENERATE=true           # Set to false to skip data generation
@@ -32,6 +35,9 @@ DO_TRAIN=true              # Set to false to skip training
 DO_EVALUATE=true           # Set to false to skip evaluation
 DO_UNCERTAINTY=true        # Set to false to skip uncertainty
 DO_WARMSTART=true          # Set to false to skip the warm-start / repair benchmark
+DO_ABLATION=true           # Set to false to skip component ablation
+DO_STRESS=true             # Set to false to skip renewable variability stress benchmark
+DO_DEFENSE_PLOTS=true      # Set to false to skip defense & cost figure generation
 
 echo "=========================================================="
 echo "    STARTING ISOLATED PARALLEL PIPELINES (33, 57, 118)"
@@ -89,7 +95,7 @@ run_case_pipeline() {
 
     # 4. Evaluation Benchmark
     if [ "$DO_EVALUATE" = true ]; then
-        python scripts/evaluate.py --task $TASK --case $case_id > "${log_prefix}_evaluation.txt" 2>&1
+        python scripts/evaluate.py --task $TASK --case $case_id --model "$MODELS" > "${log_prefix}_evaluation.txt" 2>&1
         echo "✅ [Case $case_id] Benchmarks Complete"
     else
         echo "⏭️  [Case $case_id] Skipping Evaluation (DO_EVALUATE=false)"
@@ -97,7 +103,7 @@ run_case_pipeline() {
     
     # 5. Uncertainty Analysis
     if [ "$DO_UNCERTAINTY" = true ]; then
-        python scripts/analyze_uncertainty.py --task $TASK --case $case_id > "${log_prefix}_uncertainty.txt" 2>&1
+        python scripts/analyze_uncertainty.py --task $TASK --case $case_id --model "$MODELS" > "${log_prefix}_uncertainty.txt" 2>&1
         echo "✅ [Case $case_id] Uncertainty Complete"
     else
         echo "⏭️  [Case $case_id] Skipping Uncertainty Analysis (DO_UNCERTAINTY=false)"
@@ -105,10 +111,37 @@ run_case_pipeline() {
 
     # 6. Warm-start and predict-then-repair benchmark
     if [ "$DO_WARMSTART" = true ]; then
-        python scripts/benchmark_warmstart.py --task $TASK --case $case_id > "${log_prefix}_warmstart.txt" 2>&1
+        local trials=1
+        if [ "$TASK" = "pf" ]; then trials=3; fi
+        python scripts/benchmark_warmstart.py --task $TASK --case $case_id --models "$MODELS" --samples 60 --trials $trials > "${log_prefix}_warmstart.txt" 2>&1
         echo "✅ [Case $case_id] Warm-start Benchmark Complete"
     else
         echo "⏭️  [Case $case_id] Skipping Warm-start Benchmark (DO_WARMSTART=false)"
+    fi
+
+    # 7. Component Ablation
+    if [ "$DO_ABLATION" = true ]; then
+        python scripts/run_ablation.py --task $TASK --case $case_id --seeds 0,1,2 --epochs 15 --warmstart --ws-samples 30 > "${log_prefix}_ablation.txt" 2>&1
+        echo "✅ [Case $case_id] Ablation Complete"
+    else
+        echo "⏭️  [Case $case_id] Skipping Ablation (DO_ABLATION=false)"
+    fi
+
+    # 8. Renewable Stress Benchmark
+    if [ "$DO_STRESS" = true ]; then
+        python scripts/benchmark_stress.py --task $TASK --case $case_id --models "$MODELS" > "${log_prefix}_stress.txt" 2>&1
+        echo "✅ [Case $case_id] Stress Benchmark Complete"
+    else
+        echo "⏭️  [Case $case_id] Skipping Stress Benchmark (DO_STRESS=false)"
+    fi
+
+    # 9. Defense & Cost Figures
+    if [ "$DO_DEFENSE_PLOTS" = true ]; then
+        rm -rf "reports/${TASK}/cost/case${case_id}"
+        python scripts/plot_opf_defense.py --task $TASK --case $case_id > "${log_prefix}_defense_plots.txt" 2>&1
+        echo "✅ [Case $case_id] Defense & Cost Plots Complete"
+    else
+        echo "⏭️  [Case $case_id] Skipping Defense Plots (DO_DEFENSE_PLOTS=false)"
     fi
     
     echo "🎉 [Case $case_id] PIPELINE FINISHED SUCCESSFULLY!"

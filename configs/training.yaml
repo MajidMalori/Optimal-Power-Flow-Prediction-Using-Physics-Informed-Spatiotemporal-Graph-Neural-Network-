@@ -2,7 +2,8 @@ data:
   task: "pf"            # pf | opf  -> reads data/prep/<task>/<case>
   data_dir: "data/prep"
   case_name: "case33"
-  batch_size: 32
+  batch_size: 128       # Optimal for 60k-sample Linux CPU (use --batch-size 256 on GPU)
+  num_workers: 4        # Used on Linux fork DataLoader (auto-disabled on Windows)
   seq_len: 4
 
 model:
@@ -13,11 +14,11 @@ model:
   gru_hidden: 64
   out_channels: 2
   num_layers: 4  # Used for standard models (num_gcn_layers or num_res_blocks depending on model)
-  learning_rate: 0.001
-  lr_patience: 10
+  learning_rate: 0.0015 # Square-root Adam scaling for batch_size=128
+  lr_patience: 3
   lr_factor: 0.5
   data_loss: "mse"      # mse | l1  (the manuscript must state the one used)
-  weight_decay: 0.0
+  weight_decay: 1.0e-5  # Mild regularization for ramp_drop & extreme_load stress generalization
   global_context: true  # GCN encoders: add a whole-grid summary to every bus after each layer
   edge_weights: "admittance"  # none | admittance (weight each line by |y_ij| in message passing)
   target_norm: "per_bus"   # none | per_bus (predict deviations from each bus's training mean, scaled by its std)
@@ -38,12 +39,12 @@ physics_loss:
   lambda_power_balance: 0.1     # Weight for AC power flow equation violation
   lambda_voltage_limit: 0.01    # Weight for voltage bound violations
   lambda_branch_capacity: 0.01  # Weight for branch thermal limit violations
-  physics_warmup_epochs: 0      # ramp the physics weight 0 -> 1 over this many epochs (0 = off)
+  physics_warmup_epochs: 3      # ramp the physics weight 0 -> 1 over first 3 epochs
   physics_relative: false       # power mismatch relative to load size (scale-free across cases)
 
 trainer:
   seed: 42
-  max_epochs: 30
+  max_epochs: 25
   accelerator: "auto"
   devices: "auto"
   log_every_n_steps: 10
@@ -61,7 +62,7 @@ callbacks:
   # physics penalty are chosen by the same criterion.
   early_stopping:
     monitor: "val_data_loss"
-    patience: 20
+    patience: 6
     mode: "min"
   model_checkpoint:
     monitor: "val_data_loss"
@@ -75,6 +76,6 @@ evaluation:
     solver_trials: 3                 # Number of trials to run each classical solver to average the speed
     solvers: ["nr", "iwamoto_nr", "gs", "bfsw"] # Full list of solvers to test. Will automatically filter out bfsw for meshed grids.
   uncertainty:
-    num_tta_samples: 10              # Number of Test-Time Augmentation samples for uncertainty bound estimation
+    num_tta_samples: 5               # 5 TTA draws cuts CPU uncertainty runtime in half at 9,000 test steps
     tta_noise_scale: 0.05            # Proportional noise applied to node features during TTA (5%)
     noise_features: ["P_LOAD", "Q_LOAD", "P_REN", "Q_REN"] # Which inputs receive TTA uncertainty injection

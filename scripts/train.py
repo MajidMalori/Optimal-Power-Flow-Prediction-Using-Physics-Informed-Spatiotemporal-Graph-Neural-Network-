@@ -125,6 +125,7 @@ def train_single_model(model_name, case_name, config, group_name):
         task=run_config['data'].get('task'),
         # spatial models see the same target steps as the temporal ones
         align_seq_len=run_config['data']['seq_len'],
+        num_workers=int(run_config['data'].get('num_workers', 0)),
     )
 
     # 2. Model

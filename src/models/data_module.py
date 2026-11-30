@@ -125,7 +125,7 @@ class SpatioTemporalDataset(Dataset):
 
 class PowerFlowDataModule(L.LightningDataModule):
     def __init__(self, data_dir: str, case_name: str, batch_size: int = 32, seq_len: int = 1, task: str = None,
-                 align_seq_len: int = 1):
+                 align_seq_len: int = 1, num_workers: int = 0):
         super().__init__()
         # New layout: data/prep/<task>/<case>; old layout data/prep/<case> still works.
         task_dir = os.path.join(data_dir, task, case_name) if task else None
@@ -136,6 +136,8 @@ class PowerFlowDataModule(L.LightningDataModule):
         # Spatial models (seq_len 1) can be restricted to the same target steps
         # as temporal models with window length ``align_seq_len``.
         self.align_seq_len = max(1, int(align_seq_len))
+        # On Linux, fork-based workers speed up 60k-sample training; keep 0 on Windows spawn.
+        self.num_workers = int(num_workers) if os.name != "nt" else 0
         self.meta = {}
 
     def setup(self, stage=None):
@@ -211,11 +213,20 @@ class PowerFlowDataModule(L.LightningDataModule):
         
         return result
 
+    def _loader_kwargs(self):
+        return dict(
+            batch_size=self.batch_size,
+            collate_fn=self.collate_fn,
+            num_workers=self.num_workers,
+            persistent_workers=self.num_workers > 0,
+            pin_memory=torch.cuda.is_available(),
+        )
+
     def train_dataloader(self):
-        return DataLoader(self.train_dataset, batch_size=self.batch_size, shuffle=True, collate_fn=self.collate_fn)
+        return DataLoader(self.train_dataset, shuffle=True, **self._loader_kwargs())
 
     def val_dataloader(self):
-        return DataLoader(self.val_dataset, batch_size=self.batch_size, shuffle=False, collate_fn=self.collate_fn)
+        return DataLoader(self.val_dataset, shuffle=False, **self._loader_kwargs())
 
     def test_dataloader(self):
-        return DataLoader(self.test_dataset, batch_size=self.batch_size, shuffle=False, collate_fn=self.collate_fn)
+        return DataLoader(self.test_dataset, shuffle=False, **self._loader_kwargs())
