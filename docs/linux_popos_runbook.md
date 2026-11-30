@@ -55,17 +55,37 @@ Fetches the latest commits from `origin/main` (including this runbook and all tu
 git pull origin main
 ```
 
-### 1.6 Create an isolated Python virtual environment
-Creates `.venv/` inside the repo so project packages never conflict with Pop!_OS system Python.
+### 1.6 Create & activate your Python environment (Choose Option A or Option B)
+
+#### Option A: Using `pyenv` + `pyenv-virtualenv` (pins exact Python 3.12.3 & auto-activates)
+If you previously created `.venv`, remove it first:
+
+```bash
+deactivate 2>/dev/null || true
+rm -rf .venv
+```
+
+Install Python 3.12.3 and create a dedicated virtualenv for this repo:
+
+```bash
+pyenv install 3.12.3
+```
+
+```bash
+pyenv virtualenv 3.12.3 opf-gnn
+```
+
+```bash
+pyenv local opf-gnn
+```
+
+*(Because of `pyenv local opf-gnn`, the `opf-gnn` environment activates automatically every time you `cd` into this repo — no need to run `source .venv/bin/activate`!)*
+
+#### Option B: Standard built-in `.venv` (Pop!_OS 24.04 ships with Python 3.12)
+Creates `.venv/` inside the repo and activates it (run `source .venv/bin/activate` in each new terminal tab):
 
 ```bash
 python3 -m venv .venv
-```
-
-### 1.7 Activate the virtual environment
-Switches `python` and `pip` to use `.venv/`. You will see `(.venv)` at the start of your prompt. **Run this once in every new terminal tab you open.**
-
-```bash
 source .venv/bin/activate
 ```
 
@@ -107,11 +127,11 @@ tmux new -s mlrun
 *(To leave `tmux` running in the background: press `Ctrl + B`, release, then press `D`. To come back later: run `tmux attach -t mlrun`.)*
 
 ### 2.3 Set environment variables inside your terminal
-Activates `.venv`, keeps W&B 100% offline (zero internet needed), and defines the 9-model list.
+Moves into the repo (auto-activates `opf-gnn` if using `pyenv`, or activates `.venv` if present), keeps W&B 100% offline (zero internet needed), and defines the 9-model list.
 
 ```bash
 cd ~/Documents/Optimal-Power-Flow-Prediction-Using-Physics-Informed-Spatiotemporal-Graph-Neural-Network-
-source .venv/bin/activate
+[ -f .venv/bin/activate ] && source .venv/bin/activate
 export WANDB_MODE=offline
 export WANDB_SILENT=true
 export MODELS="StandardGCN,DynamicGCN,PIGCN,PIGCLSTM,PIGCGRU,PIResnetGCLSTM,PIResnetGCGRU,MLP,PIMLP"
