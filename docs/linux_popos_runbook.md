@@ -358,3 +358,99 @@ htop
 ```
 
 > **14.25 GiB RAM tip:** During **Step 1 (Data Generation)**, all 3 cases run easily in parallel (~1–2 GiB total). During **Step 3 (Training at 60,000 samples)**, if `htop` shows RAM climbing above **12 GiB** while all 3 cases train simultaneously, run `case33` + `case57` in parallel first and then run `case118` sequentially by itself — zero risk of hitting swap or OOM.
+
+---
+
+## Part 6: Ready-to-Paste Blocks for Your 3 `tmux` Sessions (`mlrun`, `mlrun2`, `mlrun3`)
+
+These 3 blocks are completely self-contained (preprocess → train all 9 models → evaluate → uncertainty → warm-start → 3-seed ablation → stress test → defense & cost plots). Just `tmux attach` to each session and paste its block!
+
+### Sanity Check First (confirm all 18 raw audit files exist)
+
+```bash
+ls data/raw/opf/case33/*audit*.json data/raw/opf/case57/*audit*.json data/raw/opf/case118/*audit*.json | wc -l
+```
+
+---
+
+### Terminal 1 — `mlrun` (`case33` OPF)
+
+```bash
+cd ~/Documents/Optimal-Power-Flow-Prediction-Using-Physics-Informed-Spatiotemporal-Graph-Neural-Network-
+[ -f .venv/bin/activate ] && source .venv/bin/activate
+export TASK=opf CASE=33 EPOCHS=25 OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 WANDB_MODE=offline WANDB_SILENT=true
+export MODELS="StandardGCN,DynamicGCN,PIGCN,PIGCLSTM,PIGCGRU,PIResnetGCLSTM,PIResnetGCGRU,MLP,PIMLP"
+
+systemd-inhibit --what=idle:sleep bash -c '
+python scripts/preprocess_data.py --task $TASK --case $CASE &&
+python scripts/train.py --task $TASK --case $CASE --epochs $EPOCHS --models "$MODELS" --offline &&
+python scripts/evaluate.py --task $TASK --case $CASE --model "$MODELS" &&
+python scripts/analyze_uncertainty.py --task $TASK --case $CASE --model "$MODELS" &&
+python scripts/benchmark_warmstart.py --task $TASK --case $CASE --models "$MODELS" --samples 60 --trials 1 &&
+python scripts/run_ablation.py --task $TASK --case $CASE --seeds 0,1,2 --epochs 15 --warmstart --ws-samples 30 &&
+python scripts/benchmark_stress.py --task $TASK --case $CASE --models "$MODELS" &&
+rm -rf reports/$TASK/cost/case$CASE &&
+python scripts/plot_opf_defense.py --task $TASK --case $CASE &&
+echo "=== CASE 33 OPF COMPLETE ==="
+'
+```
+
+---
+
+### Terminal 2 — `mlrun2` (`case57` OPF)
+
+```bash
+cd ~/Documents/Optimal-Power-Flow-Prediction-Using-Physics-Informed-Spatiotemporal-Graph-Neural-Network-
+[ -f .venv/bin/activate ] && source .venv/bin/activate
+export TASK=opf CASE=57 EPOCHS=25 OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 WANDB_MODE=offline WANDB_SILENT=true
+export MODELS="StandardGCN,DynamicGCN,PIGCN,PIGCLSTM,PIGCGRU,PIResnetGCLSTM,PIResnetGCGRU,MLP,PIMLP"
+
+systemd-inhibit --what=idle:sleep bash -c '
+python scripts/preprocess_data.py --task $TASK --case $CASE &&
+python scripts/train.py --task $TASK --case $CASE --epochs $EPOCHS --models "$MODELS" --offline &&
+python scripts/evaluate.py --task $TASK --case $CASE --model "$MODELS" &&
+python scripts/analyze_uncertainty.py --task $TASK --case $CASE --model "$MODELS" &&
+python scripts/benchmark_warmstart.py --task $TASK --case $CASE --models "$MODELS" --samples 60 --trials 1 &&
+python scripts/run_ablation.py --task $TASK --case $CASE --seeds 0,1,2 --epochs 15 --warmstart --ws-samples 30 &&
+python scripts/benchmark_stress.py --task $TASK --case $CASE --models "$MODELS" &&
+rm -rf reports/$TASK/cost/case$CASE &&
+python scripts/plot_opf_defense.py --task $TASK --case $CASE &&
+echo "=== CASE 57 OPF COMPLETE ==="
+'
+```
+
+---
+
+### Terminal 3 — `mlrun3` (`case118` OPF)
+
+```bash
+cd ~/Documents/Optimal-Power-Flow-Prediction-Using-Physics-Informed-Spatiotemporal-Graph-Neural-Network-
+[ -f .venv/bin/activate ] && source .venv/bin/activate
+export TASK=opf CASE=118 EPOCHS=25 OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 WANDB_MODE=offline WANDB_SILENT=true
+export MODELS="StandardGCN,DynamicGCN,PIGCN,PIGCLSTM,PIGCGRU,PIResnetGCLSTM,PIResnetGCGRU,MLP,PIMLP"
+
+systemd-inhibit --what=idle:sleep bash -c '
+python scripts/preprocess_data.py --task $TASK --case $CASE &&
+python scripts/train.py --task $TASK --case $CASE --epochs $EPOCHS --models "$MODELS" --offline &&
+python scripts/evaluate.py --task $TASK --case $CASE --model "$MODELS" &&
+python scripts/analyze_uncertainty.py --task $TASK --case $CASE --model "$MODELS" &&
+python scripts/benchmark_warmstart.py --task $TASK --case $CASE --models "$MODELS" --samples 60 --trials 1 &&
+python scripts/run_ablation.py --task $TASK --case $CASE --seeds 0,1,2 --epochs 15 --warmstart --ws-samples 30 &&
+python scripts/benchmark_stress.py --task $TASK --case $CASE --models "$MODELS" &&
+rm -rf reports/$TASK/cost/case$CASE &&
+python scripts/plot_opf_defense.py --task $TASK --case $CASE &&
+echo "=== CASE 118 OPF COMPLETE ==="
+'
+```
+
+---
+
+### After All 3 Finish: Zip All OPF Graphs & Tables
+
+```bash
+cd ~/Documents/Optimal-Power-Flow-Prediction-Using-Physics-Informed-Spatiotemporal-Graph-Neural-Network-
+zip -r OPF_60k_Defense_Graphs_and_Tables.zip reports/opf/
+ls -lh OPF_60k_Defense_Graphs_and_Tables.zip
+```
+
+*(When you're ready to run **PF** later on the exact same cached scenarios, just change `TASK=opf` → `TASK=pf` and `--trials 1` → `--trials 3`, and run `python scripts/generate_data.py --task pf --case $CASE --timesteps 10000` before `preprocess_data.py`!)*
