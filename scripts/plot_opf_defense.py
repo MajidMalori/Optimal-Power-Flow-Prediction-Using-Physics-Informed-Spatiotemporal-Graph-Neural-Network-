@@ -8,9 +8,11 @@ and writes 300-DPI PNG figures into ``reports/opf/defense_figures/<case>/``:
     02_opf_optimality_gap_and_feasibility.png  Cost optimality gap (%) & feasibility (%)
     03_opf_warmstart_speed_and_iterations.png  Solve time (ms), iterations & speedup vs. flat
     04_opf_csr_pre_vs_post.png              Pre-solve vs. post-solve voltage CSR (%)
-    05_opf_ablation_study.png               Component ablation (accuracy, physics, CSR, NR)
+    05_opf_ablation_study.png               Component ablation (accuracy, physics, CSR ±95% CI)
     06_opf_renewable_stress.png             Renewable ramps, forecast error & extreme load
     07_opf_cost_breakeven.png               Solver time saved & break-even solves
+    08_opf_warmstart_by_renewable_fraction.png  Warm-start convergence, iterations & time by renewable share
+    09_opf_statistical_significance.png     Solver iteration distributions & Wilcoxon p-values vs. flat start
 
 Any plot whose source CSV is not present yet is cleanly skipped with a notice.
 
@@ -290,47 +292,59 @@ def plot_csr_pre_vs_post(case: str, ws_dir: str, out_dir: str, task: str = "opf"
 
 
 def plot_ablation(case: str, abl_dir: str, out_dir: str, task: str = "opf") -> str | None:
-    """05: Component ablation study (R1.4 / R2.4)."""
+    """05: Component ablation study with ±95% CI error bars and significance markers (R1.4 / R2.4)."""
     path = os.path.join(abl_dir, "ablation.csv")
     if not os.path.exists(path):
         print(f"  [skip] 05_{task}_ablation_study: ablation.csv not found")
         return None
     df = pd.read_csv(path)
-    fig, axes = plt.subplots(1, 3, figsize=(14, 4.3))
     x = np.arange(len(df))
     colors = ["#2ca02c" if v == "full" else "#1f77b4" for v in df["variant"]]
 
-    axes[0].bar(x, df["mae_vm"].values, color=colors, alpha=0.85)
-    axes[0].set_xticks(x)
-    axes[0].set_xticklabels(df["variant"], rotation=25, ha="right")
-    axes[0].set_ylabel("Voltage Magnitude MAE (p.u.)")
-    axes[0].set_title("Voltage Accuracy (Lower = Better)")
+    def _bar_ci(ax, col: str, ylabel: str, title: str, ylim_top: float | None = None):
+        vals = df[col].fillna(0).values.astype(float)
+        ci_col = f"{col}_ci95"
+        sig_col = f"{col}_significant"
+        yerr = df[ci_col].fillna(0).values.astype(float) if ci_col in df else None
+        has_err = yerr is not None and np.any(yerr > 0)
+        bars = ax.bar(x, vals, yerr=yerr if has_err else None, capsize=4 if has_err else 0,
+                      color=colors, alpha=0.85, error_kw={"elinewidth": 1.2, "ecolor": "#333333"})
+        ax.set_xticks(x)
+        ax.set_xticklabels(df["variant"], rotation=25, ha="right", fontsize=8.5)
+        ax.set_ylabel(ylabel)
+        ax.set_title(title + (" (±95% CI)" if has_err else ""))
+        top_vals = vals + (yerr if has_err else 0.0)
+        vmax = float(np.max(top_vals)) if len(top_vals) else 1.0
+        if ylim_top is not None:
+            ax.set_ylim(0, ylim_top)
+        else:
+            ax.set_ylim(0, vmax * 1.22 if vmax > 0 else 1.0)
+        if sig_col in df:
+            for b, tv, is_sig in zip(bars, top_vals, df[sig_col].fillna(False).values):
+                if bool(is_sig):
+                    ax.text(b.get_x() + b.get_width() / 2, tv + (ax.get_ylim()[1] * 0.02),
+                            "*", ha="center", va="bottom", fontsize=13, fontweight="bold", color="#d62728")
 
-    if "mae_pg" in df and df["mae_pg"].notna().any():
-        axes[1].bar(x, df["mae_pg"].values, color=colors, alpha=0.85)
-        axes[1].set_ylabel("Active Dispatch Pg MAE (p.u.)")
-        axes[1].set_title("OPF Dispatch Accuracy (Lower = Better)")
-    else:
-        axes[1].bar(x, df["power_balance"].values, color=colors, alpha=0.85)
-        axes[1].set_ylabel("Power Balance Residual")
-        axes[1].set_title("Physics Violation (Lower = Better)")
-    axes[1].set_xticks(x)
-    axes[1].set_xticklabels(df["variant"], rotation=25, ha="right")
-
-    if "csr_constraint" in df:
-        axes[2].bar(x, df["csr_constraint"].values, color=colors, alpha=0.85)
-        axes[2].set_ylim(0, 105)
-        axes[2].set_ylabel("Pre-Solve Constraint Satisfaction (%)")
-        axes[2].set_title("Constraint Satisfaction (Higher = Better)")
+    has_pg = "mae_pg" in df and df["mae_pg"].notna().any()
+    has_pb = "power_balance" in df and df["power_balance"].notna().any()
+    panels = [("mae_vm", "Voltage Magnitude MAE (p.u.)", "Voltage Accuracy (Lower = Better)", None)]
+    if has_pg:
+        panels.append(("mae_pg", "Active Dispatch Pg MAE (p.u.)", "OPF Dispatch Accuracy", None))
+    if has_pb:
+        panels.append(("power_balance", "Power Balance Residual", "Physics Violation (Lower = Better)", None))
+    if "csr_constraint" in df and df["csr_constraint"].notna().any():
+        panels.append(("csr_constraint", "Pre-Solve CSR (%)", "Constraint Satisfaction (Higher = Better)", 110.0))
     elif "ws_converged_pct" in df:
-        axes[2].bar(x, df["ws_converged_pct"].values, color=colors, alpha=0.85)
-        axes[2].set_ylim(0, 105)
-        axes[2].set_ylabel("Warm-Start Convergence (%)")
-        axes[2].set_title("Solver Convergence")
-    axes[2].set_xticks(x)
-    axes[2].set_xticklabels(df["variant"], rotation=25, ha="right")
+        panels.append(("ws_converged_pct", "Warm-Start Convergence (%)", "Solver Convergence", 110.0))
 
-    fig.suptitle(f"{case.upper()} {task.upper()} Component Ablation (Full PIResnetGCGRU vs. Variants)", fontweight="bold", y=1.02)
+    fig, axes = plt.subplots(1, len(panels), figsize=(4.5 * len(panels), 4.6))
+    if len(panels) == 1:
+        axes = [axes]
+    for ax, (col, ylab, title, ytop) in zip(axes, panels):
+        _bar_ci(ax, col, ylab, title, ytop)
+
+    fig.suptitle(f"{case.upper()} {task.upper()} Component Ablation (Full PIResnetGCGRU vs. Variants; * = non-overlapping 95% CI)",
+                 fontweight="bold", y=1.02)
     return _save(fig, out_dir, f"05_{task}_ablation_study.png")
 
 
@@ -580,6 +594,129 @@ def plot_pf_convergence_and_error(case: str, ws_dir: str, out_dir: str) -> str |
     return _save(fig, out_dir, "02_pf_convergence_and_error.png")
 
 
+def plot_warmstart_by_fraction(case: str, ws_dir: str, out_dir: str, task: str = "opf") -> str | None:
+    """08: Warm-start convergence, iterations (±95% CI), and median solve time vs. renewable penetration."""
+    path = os.path.join(ws_dir, "summary_by_frac.csv")
+    if not os.path.exists(path):
+        print(f"  [skip] 08_{task}_warmstart_by_renewable_fraction: summary_by_frac.csv not found")
+        return None
+    df = pd.read_csv(path)
+    if df.empty or "frac" not in df.columns:
+        return None
+
+    # Focus on learned warm-starts + flat/dcopf baselines so lines stay readable
+    sub = df[(df["init"] == "learned") | ((df["model"] == "-") & (df["init"].isin(["flat", "dcopf", "dc"])))].copy()
+    if sub.empty:
+        sub = df.copy()
+    sub["label"] = [_short_label(m, i) for m, i in zip(sub["model"], sub["init"])]
+    labels = list(dict.fromkeys(sub["label"]))
+    fracs_pct = sorted({int(round(float(f) * 100)) for f in sub["frac"].unique()})
+
+    fig, (ax1, ax2, ax3) = plt.subplots(1, 3, figsize=(16.5, 4.9))
+    for i, lbl in enumerate(labels):
+        g = sub[sub["label"] == lbl].sort_values("frac")
+        xs = [int(round(float(f) * 100)) for f in g["frac"].values]
+        is_base = g["model"].iloc[0] == "-"
+        ls = "--" if is_base else "-"
+        mk = "s" if is_base else "o"
+        lw = 2.2 if is_base else 1.7
+        col = "#222222" if lbl == "FLAT" else ("#7f7f7f" if is_base else PALETTE[i % len(PALETTE)])
+        ax1.plot(xs, g["converged_pct"].values, linestyle=ls, marker=mk, linewidth=lw, markersize=5, label=lbl, color=col)
+        yerr = g["iterations_ci95"].fillna(0).values if "iterations_ci95" in g else None
+        ax2.errorbar(xs, g["iterations_mean"].values, yerr=yerr, linestyle=ls, marker=mk, linewidth=lw,
+                     markersize=4.5, capsize=3, label=lbl, color=col, alpha=0.9)
+        ax3.plot(xs, g["time_ms_median"].values, linestyle=ls, marker=mk, linewidth=lw, markersize=5, label=lbl, color=col)
+
+    for ax in (ax1, ax2, ax3):
+        ax.set_xticks(fracs_pct)
+        ax.set_xlabel("Renewable Penetration (%)")
+    ax1.set_ylim(0, 108)
+    ax1.set_ylabel("Convergence Rate (%)")
+    ax1.set_title(f"{case.upper()} Convergence vs. Renewables")
+    ax2.set_ylabel("Mean Solver Iterations (±95% CI)")
+    ax2.set_title(f"{case.upper()} Iterations vs. Renewables")
+    ax3.set_ylabel("Median Solve Time (ms)")
+    ax3.set_title(f"{case.upper()} Solve Time vs. Renewables")
+
+    handles, leg_labels = ax1.get_legend_handles_labels()
+    ncol = min(len(leg_labels), 6)
+    fig.legend(handles, leg_labels, loc="upper center", bbox_to_anchor=(0.5, 1.09), ncol=ncol, frameon=True, fontsize=8)
+    return _save(fig, out_dir, f"08_{task}_warmstart_by_renewable_fraction.png")
+
+
+def plot_statistical_significance(case: str, ws_dir: str, out_dir: str, task: str = "opf") -> str | None:
+    """09: Per-scenario iteration distributions (boxplots) & paired Wilcoxon significance vs. flat start."""
+    sum_path = os.path.join(ws_dir, "summary.csv")
+    smp_path = os.path.join(ws_dir, "samples.csv")
+    if not (os.path.exists(sum_path) and os.path.exists(smp_path)):
+        print(f"  [skip] 09_{task}_statistical_significance: warmstart summary.csv or samples.csv not found")
+        return None
+    df = pd.read_csv(sum_path)
+    smp = pd.read_csv(smp_path)
+    if df.empty or smp.empty:
+        return None
+
+    df["label"] = [_short_label(m, i) for m, i in zip(df["model"], df["init"])]
+    smp["label"] = [_short_label(m, i) for m, i in zip(smp["model"], smp["init"])]
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(15.0, max(5.4, 0.34 * len(df))))
+
+    # Panel 1: Boxplots of converged solver iterations per method
+    order = df["label"].tolist()[::-1]
+    conv = smp[smp["converged"] == True]  # noqa: E712
+    dists, valid_labels, box_colors = [], [], []
+    init_map = dict(zip(df["label"], df["init"]))
+    model_map = dict(zip(df["label"], df["model"]))
+    for lbl in order:
+        vals = conv.loc[conv["label"] == lbl, "iterations"].dropna().values.astype(float)
+        if len(vals) == 0:
+            continue
+        dists.append(vals)
+        valid_labels.append(lbl)
+        ini, mod = init_map.get(lbl, ""), model_map.get(lbl, "")
+        box_colors.append("#2ca02c" if ini == "repair" else ("#7f7f7f" if mod == "-" else "#1f77b4"))
+
+    if dists:
+        bp = ax1.boxplot(dists, vert=False, tick_labels=valid_labels, patch_artist=True, showmeans=True)
+        for patch, col in zip(bp["boxes"], box_colors):
+            patch.set_facecolor(col)
+            patch.set_alpha(0.65)
+        ax1.set_xlabel("Solver Iterations Across Converged Test Scenarios")
+        ax1.set_title(f"{case.upper()} {task.upper()} Iteration Distribution (Median, IQR & Mean)")
+    else:
+        ax1.text(0.5, 0.5, "No converged iteration samples", ha="center", va="center")
+
+    # Panel 2: Paired Wilcoxon signed-rank test (-log10 p-value vs. flat start)
+    if "p_iter_vs_flat" in df.columns:
+        p_df = df[df["p_iter_vs_flat"].notna()].copy()
+        if not p_df.empty:
+            p_df = p_df.iloc[::-1].reset_index(drop=True)
+            pvals = np.clip(p_df["p_iter_vs_flat"].values.astype(float), 1e-16, 1.0)
+            neg_log_p = -np.log10(pvals)
+            y = np.arange(len(p_df))
+            cols = ["#2ca02c" if i == "repair" else ("#7f7f7f" if m == "-" else "#1f77b4")
+                    for m, i in zip(p_df["model"], p_df["init"])]
+            bars = ax2.barh(y, neg_log_p, color=cols, alpha=0.85)
+            ax2.axvline(-np.log10(0.05), color="#ff7f0e", linestyle="--", linewidth=1.3, label="p = 0.05")
+            ax2.axvline(-np.log10(0.01), color="#d62728", linestyle=":", linewidth=1.4, label="p = 0.01")
+            ax2.set_yticks(y)
+            ax2.set_yticklabels(p_df["label"], fontsize=8.5)
+            ax2.set_xlabel("-log10(Paired Wilcoxon p-value vs. Flat Start)")
+            ax2.set_title(f"{case.upper()} {task.upper()} Statistical Significance vs. Flat Start")
+            xmax = max(float(np.max(neg_log_p)), 2.5)
+            ax2.set_xlim(0, xmax * 1.28)
+            for b, pv, nlp in zip(bars, pvals, neg_log_p):
+                txt = f"p={pv:.1e}" if pv < 0.001 else f"p={pv:.3f}"
+                ax2.text(nlp + xmax * 0.015, b.get_y() + b.get_height() / 2, txt, va="center", ha="left", fontsize=7.8)
+            ax2.legend(loc="lower right", frameon=True, fontsize=8.5)
+        else:
+            ax2.text(0.5, 0.5, "No Wilcoxon p-values available", ha="center", va="center")
+    else:
+        ax2.text(0.5, 0.5, "p_iter_vs_flat column missing", ha="center", va="center")
+
+    return _save(fig, out_dir, f"09_{task}_statistical_significance.png")
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--task", choices=["opf", "pf"], default="opf")
@@ -589,6 +726,7 @@ def main():
     p.add_argument("--stress-dir", default=None)
     p.add_argument("--cost-dir", default=None)
     p.add_argument("--out", default=None)
+    p.add_argument("--strict", action="store_true", help="Exit non-zero if any defense figure is skipped")
     args = p.parse_args()
 
     task = args.task
@@ -610,6 +748,8 @@ def main():
             plot_ablation(case, abl_dir, out_dir, task=task),
             plot_stress(case, stress_dir, out_dir, task=task),
             plot_cost_breakeven(task, case, cost_dir, ws_dir, out_dir),
+            plot_warmstart_by_fraction(case, ws_dir, out_dir, task=task),
+            plot_statistical_significance(case, ws_dir, out_dir, task=task),
         ]
     else:
         saved = [
@@ -620,9 +760,13 @@ def main():
             plot_ablation(case, abl_dir, out_dir, task=task),
             plot_stress(case, stress_dir, out_dir, task=task),
             plot_cost_breakeven(task, case, cost_dir, ws_dir, out_dir),
+            plot_warmstart_by_fraction(case, ws_dir, out_dir, task=task),
+            plot_statistical_significance(case, ws_dir, out_dir, task=task),
         ]
     n_ok = sum(s is not None for s in saved)
     print(f"Done: {n_ok}/{len(saved)} defense figures generated.")
+    if args.strict and n_ok < len(saved):
+        sys.exit(f"ERROR (--strict): Only {n_ok}/{len(saved)} defense figures were generated for {case}.")
 
 
 if __name__ == "__main__":

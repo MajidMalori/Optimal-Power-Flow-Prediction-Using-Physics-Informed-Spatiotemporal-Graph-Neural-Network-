@@ -15,8 +15,10 @@ if not sys.warnoptions:
     import warnings
     warnings.simplefilter("ignore")
 
+import gc
 import time
 import glob
+import traceback
 import torch
 import yaml
 import argparse
@@ -46,6 +48,9 @@ def get_latest_checkpoint(model_name, case_name, task="pf"):
     for root in (os.path.join(PROJECT_ROOT, "checkpoints", task), os.path.join(PROJECT_ROOT, "checkpoints")):
         files = glob.glob(os.path.join(root, "**", f"{model_name}_{case_name}", "*.ckpt"), recursive=True)
         if files:
+            non_abl = [f for f in files if "_abl_" not in f]
+            if non_abl:
+                files = non_abl
             return max(files, key=os.path.getmtime)
     return None
 
@@ -198,24 +203,33 @@ def main():
     parser.add_argument("--case", type=str, default="case33")
     parser.add_argument("--model", type=str, default="all")
     parser.add_argument("--checkpoint", type=str, default=None)
-    parser.add_argument("--tta_samples", type=int, default=10)
+    parser.add_argument("--tta_samples", type=int, default=None,
+                        help="Number of TTA draws (default: evaluation.uncertainty.num_tta_samples in configs/training.yaml)")
     args = parser.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    config_path = os.path.join(PROJECT_ROOT, "configs", "training.yaml")
+    with open(config_path, 'r') as f:
+        config = yaml.safe_load(f)
+    tta_samples = (args.tta_samples if args.tta_samples is not None
+                   else int(config.get("evaluation", {}).get("uncertainty", {}).get("num_tta_samples", 10)))
 
     if args.case.lower() == "all":
         cases = ["case33", "case57", "case118"]
     else:
         cases = [args.case if args.case.startswith("case") else f"case{args.case}"]
 
-    model_list = ([m for m in MODEL_REGISTRY if m != "GridModel"] if args.model.lower() == "all"
-                  else args.model.split(","))
+    explicit_models = args.model.lower() != "all"
+    model_list = ([m for m in MODEL_REGISTRY if m != "GridModel"] if not explicit_models
+                  else [m.strip() for m in args.model.split(",") if m.strip()])
 
+    failures = []
     for case in cases:
-        print(f"\nUncertainty Analysis: {case}")
+        print(f"\nUncertainty Analysis: {case} (num_tta={tta_samples})")
         print("-" * 40)
         
-        # Reports go to reports/evaluation/uncertainty/[case]
+        # Reports go to reports/<task>/uncertainty/<case>
         uncertainty_dir = os.path.join(PROJECT_ROOT, "reports", args.task, "uncertainty", case)
         if os.path.exists(uncertainty_dir):
             shutil.rmtree(uncertainty_dir)
@@ -232,9 +246,12 @@ def main():
             pbar.set_postfix_str(f"Processing {model_name}... ")
             ckpt = args.checkpoint if args.checkpoint else get_latest_checkpoint(model_name, case, args.task)
             if not ckpt:
+                print(f"  [MISSING] {model_name} on {case}: no checkpoint found under checkpoints/{args.task}")
+                if explicit_models:
+                    failures.append((case, model_name, "checkpoint not found"))
                 continue
             try:
-                res = run_uncertainty_analysis(model_name, case, ckpt, device, num_tta=args.tta_samples, task=args.task)
+                res = run_uncertainty_analysis(model_name, case, ckpt, device, num_tta=tta_samples, task=args.task)
                 all_results.append(res)
                 
                 # Immediate Uncertainty Plotting
@@ -245,7 +262,10 @@ def main():
                     plot_temporal_comparison_curves(res['uncertainty'], case, temporal_path, model_name)
                     
             except Exception as e:
-                print(f"  [ERROR] {model_name}: {type(e).__name__}: {e}")
+                print(f"  [ERROR] {model_name}: {type(e).__name__}: {e}\n{traceback.format_exc()}")
+                failures.append((case, model_name, f"{type(e).__name__}: {e}"))
+            finally:
+                gc.collect()
                 
         # Final Tabular Summary report
         if all_results:
@@ -298,6 +318,12 @@ def main():
             df_tmp = pd.DataFrame(temporal_data)
             df_tmp.to_csv(os.path.join(csv_dir, f"{case}_temporal_uncertainty.csv"), index=False)
             print("")
+
+    if failures:
+        print("\nUNCERTAINTY FAILURES / MISSING MODELS:")
+        for c, m, err in failures:
+            print(f"  - {c} / {m}: {err}")
+        sys.exit(1)
 
 
 if __name__ == "__main__":

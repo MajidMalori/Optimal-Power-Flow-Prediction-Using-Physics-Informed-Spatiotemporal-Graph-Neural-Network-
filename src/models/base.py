@@ -313,7 +313,15 @@ class GridModel(L.LightningModule):
         if dm is None:
             raise RuntimeError("target_norm='per_bus' needs a datamodule to compute the target statistics")
         hp = self.hparams
-        y = torch.cat([select_targets(b["targets"], hp.task, hp.out_channels) for b in dm.train_dataloader()])
+        ds = getattr(dm, "train_dataset", None)
+        if ds is not None and hasattr(ds, "targets") and hasattr(ds, "index"):
+            # Compute target stats directly from the in-memory training split without
+            # spinning up DataLoader workers or copying Ybus tensors per batch.
+            offset = (int(getattr(ds, "seq_len", 1)) - 1) if hasattr(ds, "seq_len") else 0
+            target_rows = ds.index + offset
+            y = select_targets(ds.targets[target_rows], hp.task, hp.out_channels)
+        else:
+            y = torch.cat([select_targets(b["targets"], hp.task, hp.out_channels) for b in dm.train_dataloader()])
         self.set_target_stats(y.to(self.target_mean.device))
 
     # ---------------------------------------------------------------- losses

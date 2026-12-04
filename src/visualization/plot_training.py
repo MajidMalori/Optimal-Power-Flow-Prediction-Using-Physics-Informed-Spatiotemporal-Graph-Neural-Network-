@@ -3,6 +3,8 @@ import json
 import os
 from typing import Dict, List, Optional, Tuple
 
+import matplotlib
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 
@@ -63,22 +65,63 @@ def plot_loss_curves(metrics_epoch_csv: str, output_path: str) -> Optional[str]:
     epochs = _epochs(rows)
     train_loss = _series(rows, "train_loss")
     val_loss = _series(rows, "val_loss")
+    train_data = _series(rows, "train_data_loss")
+    val_data = _series(rows, "val_data_loss")
+    val_pb = _series(rows, "val_power_balance")
+    val_vm = _series(rows, "val_mae_vm")
 
     if train_loss is None and val_loss is None:
         return None
 
-    fig, ax = plt.subplots(figsize=(10, 5.5))
+    has_diag = (val_pb is not None) or (val_vm is not None)
+    if has_diag:
+        fig, (ax, ax_diag) = plt.subplots(1, 2, figsize=(14, 5.2))
+    else:
+        fig, ax = plt.subplots(figsize=(10, 5.5))
+        ax_diag = None
+
     if train_loss is not None:
         ax.plot(epochs, train_loss, label="train_loss", linewidth=2)
     if val_loss is not None:
         ax.plot(epochs, val_loss, label="val_loss", linewidth=2)
-        best_idx = int(min(range(len(val_loss)), key=lambda i: val_loss[i]))
-        ax.axvline(epochs[best_idx], linestyle="--", linewidth=1.5, alpha=0.7)
+    if train_data is not None and train_data != train_loss:
+        ax.plot(epochs, train_data, label="train_data_loss", linewidth=1.5, linestyle="--", alpha=0.8)
+    if val_data is not None and val_data != val_loss:
+        ax.plot(epochs, val_data, label="val_data_loss", linewidth=1.8, linestyle="--", alpha=0.9)
+
+    ref_curve = val_data if val_data is not None else val_loss
+    if ref_curve is not None:
+        best_idx = int(min(range(len(ref_curve)), key=lambda i: ref_curve[i]))
+        best_label = "best val_data_loss" if val_data is not None else "best val_loss"
+        ax.axvline(epochs[best_idx], linestyle=":", linewidth=1.5, alpha=0.8, color="gray",
+                   label=f"{best_label} (ep {epochs[best_idx]})")
 
     ax.set_xlabel("Epoch")
     ax.set_ylabel("Loss")
-    ax.set_title("Training Curves")
+    ax.set_title("Training & Validation Loss Curves")
     ax.legend(loc="best", frameon=True)
+
+    if ax_diag is not None:
+        if val_vm is not None:
+            ax_diag.plot(epochs, val_vm, label="val_mae_vm (p.u.)", linewidth=2, color="#1f77b4")
+            ax_diag.set_ylabel("Validation |V| MAE (p.u.)", color="#1f77b4")
+        ax_diag.set_xlabel("Epoch")
+        ax_diag.set_title("Validation Accuracy & Physics Convergence")
+        if val_pb is not None:
+            if val_vm is not None:
+                ax_r = ax_diag.twinx()
+                ax_r.plot(epochs, val_pb, label="val_power_balance", linewidth=2, linestyle="--", color="#d62728")
+                ax_r.set_ylabel("Val Power Balance Residual", color="#d62728")
+                ax_r.grid(False)
+                h1, l1 = ax_diag.get_legend_handles_labels()
+                h2, l2 = ax_r.get_legend_handles_labels()
+                ax_diag.legend(h1 + h2, l1 + l2, loc="best", frameon=True)
+            else:
+                ax_diag.plot(epochs, val_pb, label="val_power_balance", linewidth=2, color="#d62728")
+                ax_diag.set_ylabel("Val Power Balance Residual")
+                ax_diag.legend(loc="best", frameon=True)
+        else:
+            ax_diag.legend(loc="best", frameon=True)
 
     os.makedirs(os.path.dirname(output_path), exist_ok=True)
     fig.tight_layout()
@@ -167,7 +210,12 @@ def plot_test_metrics(test_metrics_csv: str, output_path: str) -> Optional[str]:
     return output_path
 
 
-def plot_case_loss_overlay(per_model_metrics_csvs: Dict[str, str], output_path: str) -> Optional[str]:
+def plot_case_loss_overlay(
+    per_model_metrics_csvs: Dict[str, str],
+    output_path: str,
+    metric_key: str = "val_loss",
+    title: Optional[str] = None,
+) -> Optional[str]:
     series = []
     for model, path in per_model_metrics_csvs.items():
         if not os.path.exists(path):
@@ -175,21 +223,21 @@ def plot_case_loss_overlay(per_model_metrics_csvs: Dict[str, str], output_path: 
         rows = _read_csv(path)
         if not rows:
             continue
-        val_loss = _series(rows, "val_loss")
-        if val_loss is None:
+        vals = _series(rows, metric_key)
+        if vals is None:
             continue
-        series.append((model, _epochs(rows), val_loss))
+        series.append((model, _epochs(rows), vals))
 
     if not series:
         return None
 
     _style()
     fig, ax = plt.subplots(figsize=(11, 6))
-    for model, epochs, val_loss in series:
-        ax.plot(epochs, val_loss, linewidth=2, label=model)
+    for model, epochs, vals in series:
+        ax.plot(epochs, vals, linewidth=2, label=model)
     ax.set_xlabel("Epoch")
-    ax.set_ylabel("val_loss")
-    ax.set_title("Validation Loss Comparison")
+    ax.set_ylabel(metric_key)
+    ax.set_title(title or f"Validation Loss Comparison ({metric_key})")
     ax.legend(loc="best", frameon=True, ncol=2)
 
     os.makedirs(os.path.dirname(output_path), exist_ok=True)

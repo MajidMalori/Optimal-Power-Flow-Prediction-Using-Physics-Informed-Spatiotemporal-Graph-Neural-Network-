@@ -295,6 +295,8 @@ clean-training: clean-logs clean-checkpoints clean-wandb
 
 # Clean up only report directories
 clean-reports:
+	@rm -rf reports/opf/
+	@rm -rf reports/pf/
 	@rm -rf reports/data/raw/
 	@rm -rf reports/data/prep/
 	@rm -rf reports/animations/

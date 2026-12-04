@@ -33,6 +33,7 @@ with --keep-ckpt the best checkpoints stay in checkpoints/<task>/qc_<case>[_<tag
 import argparse
 import contextlib
 import copy
+import gc
 import math
 import os
 import sys
@@ -172,6 +173,9 @@ def train_once(config, case, model_name, seed, epochs, workdir, shift=False):
         res = trainer.test(model, dataloaders=sdm.test_dataloader(), verbose=False)[0]
         for k, v in res.items():
             row[k.replace("test_", "shift_")] = float(v)
+        del sdm
+    del trainer, model, dm
+    gc.collect()
     return row
 
 

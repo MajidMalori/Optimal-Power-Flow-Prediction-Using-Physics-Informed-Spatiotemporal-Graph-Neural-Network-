@@ -5,10 +5,10 @@
 # Orchestrates 3 completely isolated pipelines (Case 33, 57, 118) simultaneously
 # ==============================================================================
 
-# Case Selection (Set to true to include in the parallel run)
-DO_CASE_33=true
-DO_CASE_57=true
-DO_CASE_118=true
+# Case Selection (Set to true to include in the run; overridable via env vars)
+DO_CASE_33=${DO_CASE_33:-true}
+DO_CASE_57=${DO_CASE_57:-true}
+DO_CASE_118=${DO_CASE_118:-true}
 
 # Configurations (can be overridden via env vars, e.g. TASK=opf bash run_pipeline.sh)
 TASK=${TASK:-opf}           # pf or opf: data, checkpoints and reports go under <task>/
@@ -21,37 +21,56 @@ export MKL_NUM_THREADS=${MKL_NUM_THREADS:-4}
 export WANDB_SILENT=true
 export WANDB_MODE=offline
 
-# Cleanup Controls (set to true to wipe before running)
-DO_CLEAN_REPORTS=false     # Set true to wipe reports before starting
-DO_CLEAN_LOGS=false        # Set true to wipe local training logs
-DO_CLEAN_WANDB=false       # Set true to wipe wandb logs
-DO_CLEAN_RAW_DATA=false    # Wipe raw datasets (caution: long re-generation)
-DO_CLEAN_PROCESSED_DATA=false
+# Execution Mode (default sequential for safe RAM & full CPU per case; set PARALLEL=true for concurrent runs)
+PARALLEL=${PARALLEL:-false}
+
+# Cleanup Controls (set to true via env vars or below to wipe before running)
+DO_CLEAN_REPORTS=${DO_CLEAN_REPORTS:-false}         # Wipe reports/${TASK} before starting
+DO_CLEAN_CHECKPOINTS=${DO_CLEAN_CHECKPOINTS:-false} # Wipe checkpoints/${TASK} before starting
+DO_CLEAN_LOGS=${DO_CLEAN_LOGS:-false}               # Wipe local training logs
+DO_CLEAN_WANDB=${DO_CLEAN_WANDB:-false}             # Wipe wandb logs
+DO_CLEAN_RAW_DATA=${DO_CLEAN_RAW_DATA:-false}       # Wipe raw datasets (caution: long re-generation)
+DO_CLEAN_PROCESSED_DATA=${DO_CLEAN_PROCESSED_DATA:-false}
 
 # Pipeline Execution Controls
-DO_GENERATE=true           # Set to false to skip data generation
-DO_PREPROCESS=true         # Set to false to skip preprocessing
-DO_TRAIN=true              # Set to false to skip training
-DO_EVALUATE=true           # Set to false to skip evaluation
-DO_UNCERTAINTY=true        # Set to false to skip uncertainty
-DO_WARMSTART=true          # Set to false to skip the warm-start / repair benchmark
-DO_ABLATION=true           # Set to false to skip component ablation
-DO_STRESS=true             # Set to false to skip renewable variability stress benchmark
-DO_DEFENSE_PLOTS=true      # Set to false to skip defense & cost figure generation
+DO_GENERATE=${DO_GENERATE:-true}           # Set to false to reuse existing raw data
+DO_PREPROCESS=${DO_PREPROCESS:-true}       # Set to false to skip preprocessing
+DO_TRAIN=${DO_TRAIN:-true}                 # Set to false to skip training
+DO_EVALUATE=${DO_EVALUATE:-true}           # Set to false to skip evaluation
+DO_UNCERTAINTY=${DO_UNCERTAINTY:-true}     # Set to false to skip uncertainty
+DO_WARMSTART=${DO_WARMSTART:-true}         # Set to false to skip the warm-start / repair benchmark
+DO_ABLATION=${DO_ABLATION:-true}           # Set to false to skip component ablation
+DO_STRESS=${DO_STRESS:-true}               # Set to false to skip renewable variability stress benchmark
+DO_DEFENSE_PLOTS=${DO_DEFENSE_PLOTS:-true} # Set to false to skip defense & cost figure generation
+DO_VERIFY=${DO_VERIFY:-true}               # Verify all 9 models & all PNGs are present and non-blank
 
 echo "=========================================================="
-echo "    STARTING ISOLATED PARALLEL PIPELINES (33, 57, 118)"
+echo "    STARTING PIPELINES (33, 57, 118) | PARALLEL=$PARALLEL"
 echo "=========================================================="
 
 # Cleanup background processes on exit (Ctrl+C)
 trap "kill 0" EXIT
 
 echo "Performing granular cleanup..."
-if [ "$DO_CLEAN_REPORTS" = true ]; then echo "🧹 Cleaning reports..."; make clean-reports; fi
+if [ "$DO_CLEAN_REPORTS" = true ]; then
+    echo "🧹 Cleaning reports/${TASK}..."
+    if [ "$DO_GENERATE" = true ]; then
+        rm -rf "reports/${TASK}"
+    else
+        # Keep raw-data plots when reusing existing raw data (DO_GENERATE=false)
+        for sub in training evaluation uncertainty warmstart ablation quick_compare stress cost defense_figures; do
+            rm -rf "reports/${TASK}/${sub}"
+        done
+        if [ "$DO_PREPROCESS" = true ]; then
+            rm -rf "reports/${TASK}/data/prep"
+        fi
+    fi
+fi
+if [ "$DO_CLEAN_CHECKPOINTS" = true ]; then echo "🧹 Cleaning checkpoints/${TASK}..."; rm -rf "checkpoints/${TASK}"; fi
 if [ "$DO_CLEAN_LOGS" = true ]; then echo "🧹 Cleaning logs..."; make clean-logs; fi
 if [ "$DO_CLEAN_WANDB" = true ]; then echo "🧹 Cleaning W&B logs..."; make clean-wandb; fi
-if [ "$DO_CLEAN_RAW_DATA" = true ]; then echo "🧹 Cleaning raw data..."; make clean-data-raw; fi
-if [ "$DO_CLEAN_PROCESSED_DATA" = true ]; then echo "🧹 Cleaning processed data..."; make clean-data-processed; fi
+if [ "$DO_CLEAN_RAW_DATA" = true ]; then echo "🧹 Cleaning raw data..."; rm -rf "data/raw/${TASK}"; fi
+if [ "$DO_CLEAN_PROCESSED_DATA" = true ]; then echo "🧹 Cleaning processed data..."; rm -rf "data/prep/${TASK}"; fi
 echo "Cleanup complete."
 echo ""
 
@@ -96,6 +115,7 @@ run_case_pipeline() {
     # 4. Evaluation Benchmark
     if [ "$DO_EVALUATE" = true ]; then
         python scripts/evaluate.py --task $TASK --case $case_id --model "$MODELS" > "${log_prefix}_evaluation.txt" 2>&1
+        if [ $? -ne 0 ]; then echo "❌ [Case $case_id] Failed at Evaluation"; return 1; fi
         echo "✅ [Case $case_id] Benchmarks Complete"
     else
         echo "⏭️  [Case $case_id] Skipping Evaluation (DO_EVALUATE=false)"
@@ -104,6 +124,7 @@ run_case_pipeline() {
     # 5. Uncertainty Analysis
     if [ "$DO_UNCERTAINTY" = true ]; then
         python scripts/analyze_uncertainty.py --task $TASK --case $case_id --model "$MODELS" > "${log_prefix}_uncertainty.txt" 2>&1
+        if [ $? -ne 0 ]; then echo "❌ [Case $case_id] Failed at Uncertainty Analysis"; return 1; fi
         echo "✅ [Case $case_id] Uncertainty Complete"
     else
         echo "⏭️  [Case $case_id] Skipping Uncertainty Analysis (DO_UNCERTAINTY=false)"
@@ -114,6 +135,7 @@ run_case_pipeline() {
         local trials=1
         if [ "$TASK" = "pf" ]; then trials=3; fi
         python scripts/benchmark_warmstart.py --task $TASK --case $case_id --models "$MODELS" --samples 60 --trials $trials > "${log_prefix}_warmstart.txt" 2>&1
+        if [ $? -ne 0 ]; then echo "❌ [Case $case_id] Failed at Warm-start Benchmark"; return 1; fi
         echo "✅ [Case $case_id] Warm-start Benchmark Complete"
     else
         echo "⏭️  [Case $case_id] Skipping Warm-start Benchmark (DO_WARMSTART=false)"
@@ -121,7 +143,8 @@ run_case_pipeline() {
 
     # 7. Component Ablation
     if [ "$DO_ABLATION" = true ]; then
-        python scripts/run_ablation.py --task $TASK --case $case_id --seeds 0,1,2 --epochs 15 --warmstart --ws-samples 30 > "${log_prefix}_ablation.txt" 2>&1
+        python scripts/run_ablation.py --task $TASK --case $case_id --seeds 0,1,2 --epochs 15 --warmstart --ws-samples 30 --resume > "${log_prefix}_ablation.txt" 2>&1
+        if [ $? -ne 0 ]; then echo "❌ [Case $case_id] Failed at Ablation"; return 1; fi
         echo "✅ [Case $case_id] Ablation Complete"
     else
         echo "⏭️  [Case $case_id] Skipping Ablation (DO_ABLATION=false)"
@@ -130,6 +153,7 @@ run_case_pipeline() {
     # 8. Renewable Stress Benchmark
     if [ "$DO_STRESS" = true ]; then
         python scripts/benchmark_stress.py --task $TASK --case $case_id --models "$MODELS" > "${log_prefix}_stress.txt" 2>&1
+        if [ $? -ne 0 ]; then echo "❌ [Case $case_id] Failed at Stress Benchmark"; return 1; fi
         echo "✅ [Case $case_id] Stress Benchmark Complete"
     else
         echo "⏭️  [Case $case_id] Skipping Stress Benchmark (DO_STRESS=false)"
@@ -138,40 +162,48 @@ run_case_pipeline() {
     # 9. Defense & Cost Figures
     if [ "$DO_DEFENSE_PLOTS" = true ]; then
         rm -rf "reports/${TASK}/cost/case${case_id}"
-        python scripts/plot_opf_defense.py --task $TASK --case $case_id > "${log_prefix}_defense_plots.txt" 2>&1
+        python scripts/plot_opf_defense.py --task $TASK --case $case_id --strict > "${log_prefix}_defense_plots.txt" 2>&1
+        if [ $? -ne 0 ]; then echo "❌ [Case $case_id] Failed at Defense & Cost Plots"; return 1; fi
         echo "✅ [Case $case_id] Defense & Cost Plots Complete"
     else
         echo "⏭️  [Case $case_id] Skipping Defense Plots (DO_DEFENSE_PLOTS=false)"
+    fi
+
+    # 10. Automated Report & Plot Integrity Verification
+    if [ "$DO_VERIFY" = true ]; then
+        python scripts/verify_reports.py --task $TASK --cases $case_id --models "$MODELS" > "${log_prefix}_verify.txt" 2>&1
+        if [ $? -ne 0 ]; then echo "❌ [Case $case_id] Failed Report/Plot Verification (see ${log_prefix}_verify.txt)"; return 1; fi
+        echo "✅ [Case $case_id] Report & Non-Blank Plot Verification Passed"
     fi
     
     echo "🎉 [Case $case_id] PIPELINE FINISHED SUCCESSFULLY!"
 }
 
-# Run the full pipeline function for all 3 cases in parallel (background processes)
-echo "Launching background pipelines. Monitor progress in logs/pipeline_logs/ files."
-echo ""
-
-if [ "$DO_CASE_33" = true ]; then
-    run_case_pipeline 33 &
-    PID33=$!
+FAILED=0
+if [ "$PARALLEL" = true ]; then
+    echo "Launching background pipelines in parallel. Monitor progress in logs/pipeline_logs/ files."
+    echo ""
+    if [ "$DO_CASE_33" = true ]; then run_case_pipeline 33 & PID33=$!; fi
+    if [ "$DO_CASE_57" = true ]; then run_case_pipeline 57 & PID57=$!; fi
+    if [ "$DO_CASE_118" = true ]; then run_case_pipeline 118 & PID118=$!; fi
+    if [ -n "$PID33" ]; then wait $PID33 || FAILED=1; fi
+    if [ -n "$PID57" ]; then wait $PID57 || FAILED=1; fi
+    if [ -n "$PID118" ]; then wait $PID118 || FAILED=1; fi
+else
+    echo "Running pipelines sequentially (set PARALLEL=true to run concurrently). Monitor progress in logs/pipeline_logs/ files."
+    echo ""
+    if [ "$DO_CASE_33" = true ]; then run_case_pipeline 33 || FAILED=1; fi
+    if [ "$DO_CASE_57" = true ]; then run_case_pipeline 57 || FAILED=1; fi
+    if [ "$DO_CASE_118" = true ]; then run_case_pipeline 118 || FAILED=1; fi
 fi
-
-if [ "$DO_CASE_57" = true ]; then
-    run_case_pipeline 57 &
-    PID57=$!
-fi
-
-if [ "$DO_CASE_118" = true ]; then
-    run_case_pipeline 118 &
-    PID118=$!
-fi
-
-# Wait for all independent pipelines to finish
-if [ -n "$PID33" ]; then wait $PID33; fi
-if [ -n "$PID57" ]; then wait $PID57; fi
-if [ -n "$PID118" ]; then wait $PID118; fi
 
 echo ""
+if [ $FAILED -ne 0 ]; then
+    echo "=========================================================="
+    echo "   ❌ ONE OR MORE PIPELINES FAILED! Check logs/pipeline_logs/"
+    echo "=========================================================="
+    exit 1
+fi
 echo "=========================================================="
-echo "          ALL PARALLEL PIPELINES COMPLETE!"
+echo "          ALL PIPELINES COMPLETE & VERIFIED!"
 echo "=========================================================="

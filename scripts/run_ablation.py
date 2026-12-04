@@ -22,6 +22,7 @@ Outputs: reports/<task>/ablation/<case>/{ablation.csv[, ablation_shift.csv]}
 from __future__ import annotations
 
 import argparse
+import glob
 import os
 import subprocess
 import sys
@@ -50,14 +51,18 @@ def run_variant_warmstart(args, name: str, out_dir: str) -> dict:
     first_seed = args.seeds.split(",")[0].strip()
     ckpt_root = os.path.join(ROOT, "checkpoints", args.task, f"qc_{case}_{tag}", f"s{first_seed}")
     ws_out = os.path.join(out_dir, f"ws_{name}")
-    cmd = [
-        sys.executable, "-u", os.path.join(ROOT, "scripts", "benchmark_warmstart.py"),
-        "--task", args.task, "--case", case, "--models", model,
-        "--ckpt-root", ckpt_root, "--samples", str(args.ws_samples),
-        "--trials", "1", "--out", ws_out,
-    ]
-    subprocess.run(cmd, check=True)
-    ws_df = pd.read_csv(os.path.join(ws_out, "summary.csv"))
+    ws_summary = os.path.join(ws_out, "summary.csv")
+    if getattr(args, "resume", False) and os.path.isfile(ws_summary):
+        print(f"  [resume] reusing warm-start summary for {name}: {os.path.relpath(ws_summary, ROOT)}", flush=True)
+    else:
+        cmd = [
+            sys.executable, "-u", os.path.join(ROOT, "scripts", "benchmark_warmstart.py"),
+            "--task", args.task, "--case", case, "--models", model,
+            "--ckpt-root", ckpt_root, "--samples", str(args.ws_samples),
+            "--trials", "1", "--out", ws_out,
+        ]
+        subprocess.run(cmd, check=True)
+    ws_df = pd.read_csv(ws_summary)
     info = {}
     learned = ws_df[(ws_df.model == model) & (ws_df.init == "learned")]
     if not learned.empty:
@@ -139,6 +144,8 @@ def main():
                    help="Also evaluate each ablated variant's warm-start NR/OPF convergence & CSR (R2.4)")
     p.add_argument("--ws-samples", type=int, default=20, help="Number of test samples for --warmstart")
     p.add_argument("--collect-only", action="store_true", help="Only rebuild the table from earlier runs")
+    p.add_argument("--resume", action="store_true",
+                   help="Skip variants whose quick_compare summary (and seed-0 checkpoint if --warmstart) already exist")
     args = p.parse_args()
 
     case = args.case if args.case.startswith("case") else f"case{args.case}"
@@ -146,11 +153,22 @@ def main():
     unknown = [n for n in names if n not in VARIANTS]
     if unknown:
         sys.exit(f"Unknown variants {unknown}; choose from {list(VARIANTS)}")
+    first_seed = args.seeds.split(",")[0].strip()
     dirs = {}
     for n in names:
         tag = f"abl_{n}" + (f"_{args.tag}" if args.tag else "")
-        dirs[n] = (os.path.join(ROOT, "reports", args.task, "quick_compare", f"{case}_{tag}")
-                   if args.collect_only else run_variant(args, n))
+        qc_dir = os.path.join(ROOT, "reports", args.task, "quick_compare", f"{case}_{tag}")
+        if args.collect_only:
+            dirs[n] = qc_dir
+            continue
+        if args.resume and os.path.isfile(os.path.join(qc_dir, "summary.csv")):
+            model, _ = VARIANTS[n]
+            ckpt_glob = os.path.join(ROOT, "checkpoints", args.task, f"qc_{case}_{tag}", f"s{first_seed}", f"{model}_{case}", "*.ckpt")
+            if (not args.warmstart) or glob.glob(ckpt_glob):
+                print(f"\n=== [resume] {n}: reusing {os.path.relpath(qc_dir, ROOT)}", flush=True)
+                dirs[n] = qc_dir
+                continue
+        dirs[n] = run_variant(args, n)
 
     out = os.path.join(ROOT, "reports", args.task, "ablation", case + (f"_{args.tag}" if args.tag else ""))
     os.makedirs(out, exist_ok=True)

@@ -15,8 +15,10 @@ if not sys.warnoptions:
     import warnings
     warnings.simplefilter("ignore")
 
+import gc
 import time
 import glob
+import traceback
 import torch
 import yaml
 import argparse
@@ -47,11 +49,14 @@ logging.getLogger("pandapower").setLevel(logging.ERROR)
 logging.getLogger("pypower").setLevel(logging.ERROR)
 
 def get_latest_checkpoint(model_name, case_name, task="pf"):
-    """Newest checkpoint under checkpoints/<task>/**/<model>_<case>/ (falls
+    """Newest non-ablation checkpoint under checkpoints/<task>/**/<model>_<case>/ (falls
     back to the old checkpoints/**/ layout)."""
     for root in (os.path.join(PROJECT_ROOT, "checkpoints", task), os.path.join(PROJECT_ROOT, "checkpoints")):
         files = glob.glob(os.path.join(root, "**", f"{model_name}_{case_name}", "*.ckpt"), recursive=True)
         if files:
+            non_abl = [f for f in files if "_abl_" not in f]
+            if non_abl:
+                files = non_abl
             return max(files, key=os.path.getmtime)
     return None
 
@@ -238,10 +243,12 @@ def main():
     else:
         cases = [args.case if args.case.startswith("case") else f"case{args.case}"]
 
-    model_list = ([m for m in MODEL_REGISTRY if m != "GridModel"] if args.model.lower() == "all"
-                  else args.model.split(","))
+    explicit_models = args.model.lower() != "all"
+    model_list = ([m for m in MODEL_REGISTRY if m != "GridModel"] if not explicit_models
+                  else [m.strip() for m in args.model.split(",") if m.strip()])
 
     results = []
+    failures = []
     
     for case in cases:
         print(f"\nEvaluation: {case}")
@@ -265,6 +272,9 @@ def main():
             pbar.set_postfix_str(f"Processing {model_name}... ")
             ckpt = args.checkpoint if args.checkpoint else get_latest_checkpoint(model_name, case, args.task)
             if not ckpt:
+                print(f"  [MISSING] {model_name} on {case}: no checkpoint found under checkpoints/{args.task}")
+                if explicit_models:
+                    failures.append((case, model_name, "checkpoint not found"))
                 continue
             try:
                 res = run_evaluation(model_name, case, ckpt, device, args.task)
@@ -276,7 +286,10 @@ def main():
                 
                 results.append(res)
             except Exception as e:
-                print(f"  [ERROR] {model_name}: {type(e).__name__}: {e}")
+                print(f"  [ERROR] {model_name}: {type(e).__name__}: {e}\n{traceback.format_exc()}")
+                failures.append((case, model_name, f"{type(e).__name__}: {e}"))
+            finally:
+                gc.collect()
                 
         # Final Tabular Summary Report for the current case
         case_res = [r for r in results if r['case'] == case]
@@ -390,6 +403,12 @@ def main():
             
             # Plotting
             plot_benchmark_results(case_res, case, benchmark_dir)
+
+    if failures:
+        print("\nEVALUATION FAILURES / MISSING MODELS:")
+        for c, m, err in failures:
+            print(f"  - {c} / {m}: {err}")
+        sys.exit(1)
 
 if __name__ == "__main__":
     main()

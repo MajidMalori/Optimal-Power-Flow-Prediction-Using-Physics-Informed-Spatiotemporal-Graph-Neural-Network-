@@ -13,10 +13,12 @@ Usage:
 import os
 import sys
 import copy
+import gc
 import inspect
 import argparse
 import logging
 import json
+import traceback
 from datetime import datetime
 
 # ── Suppress noisy warnings (must happen before library imports) ─────────────
@@ -189,33 +191,44 @@ def train_single_model(model_name, case_name, config, group_name):
         num_sanity_val_steps=0
     )
 
-    # 7. Train
-    trainer.fit(model, datamodule=dm)
+    # 7. Train & Test
+    ok = False
+    try:
+        trainer.fit(model, datamodule=dm)
 
-    # 8. Test (scalar metrics only)
-    test_results = trainer.test(model, datamodule=dm, ckpt_path="best")
-    
-    if test_results:
-        import pandas as pd
-        # Convert list of dicts to DataFrame
-        df_test = pd.DataFrame(test_results)
-        # Add identifying columns
-        df_test.insert(0, "case", case_name)
-        df_test.insert(0, "model", model_name)
+        # 8. Test (scalar metrics only)
+        test_results = trainer.test(model, datamodule=dm, ckpt_path="best")
+        
+        if test_results:
+            import pandas as pd
+            # Convert list of dicts to DataFrame
+            df_test = pd.DataFrame(test_results)
+            # Add identifying columns
+            df_test.insert(0, "case", case_name)
+            df_test.insert(0, "model", model_name)
 
-        per_model_test_csv = os.path.join(paths.csv_dir, "test_metrics.csv")
-        df_test.to_csv(per_model_test_csv, index=False)
+            per_model_test_csv = os.path.join(paths.csv_dir, "test_metrics.csv")
+            df_test.to_csv(per_model_test_csv, index=False)
 
-    # 9. Plots (training-only)
-    metrics_csv = recorder_cb.metrics_csv_path
-    if not run_config.get('_no_plots'):
-        plot_loss_curves(metrics_csv, os.path.join(paths.figures_dir, "loss_curves.png"))
-        plot_lr_curve(metrics_csv, os.path.join(paths.figures_dir, "lr.png"))
-        plot_timing(metrics_csv, os.path.join(paths.figures_dir, "timing.png"))
-        plot_test_metrics(os.path.join(paths.csv_dir, "test_metrics.csv"), os.path.join(paths.figures_dir, "test_metrics.png"))
-
-    # 10. Close W&B run cleanly before starting the next model
-    wandb.finish()
+        # 9. Plots (training-only)
+        metrics_csv = recorder_cb.metrics_csv_path
+        if not run_config.get('_no_plots'):
+            plot_loss_curves(metrics_csv, os.path.join(paths.figures_dir, "loss_curves.png"))
+            plot_lr_curve(metrics_csv, os.path.join(paths.figures_dir, "lr.png"))
+            plot_timing(metrics_csv, os.path.join(paths.figures_dir, "timing.png"))
+            plot_test_metrics(os.path.join(paths.csv_dir, "test_metrics.csv"), os.path.join(paths.figures_dir, "test_metrics.png"))
+        ok = True
+    finally:
+        # 10. Close W&B run and free tensors/datamodule before starting the next model
+        wandb.finish(exit_code=0 if ok else 1)
+        del trainer, model, dm
+        gc.collect()
+        try:
+            import torch
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
 
 
 # ── Main ─────────────────────────────────────────────────────────────────────
@@ -283,12 +296,14 @@ def main():
     print(f"\nTraining {total} model(s) | Mode: {wandb_mode} | Cases: {', '.join(cases)}")
 
     import shutil
+    failed_runs = []
     for case_name in cases:
         # Clear out old training reports for this case unless --keep-existing
         report_dir = os.path.join(PROJECT_ROOT, "reports", task, "training", case_name)
         if os.path.exists(report_dir) and not args.keep_existing:
             shutil.rmtree(report_dir)
-            
+
+        case_failed = []
         for model_name in models_to_train:
             current += 1
             print(f"\n{'='*60}")
@@ -298,8 +313,16 @@ def main():
             try:
                 train_single_model(model_name, case_name, config, group_name)
             except Exception as e:
-                print(f"\nERROR: {model_name} on {case_name} failed: {e}")
+                tb = traceback.format_exc()
+                print(f"\nERROR: {model_name} on {case_name} failed: {type(e).__name__}: {e}\n{tb}")
+                err_dir = os.path.join(PROJECT_ROOT, "reports", task, "training", case_name, model_name)
+                os.makedirs(err_dir, exist_ok=True)
+                with open(os.path.join(err_dir, "error.log"), "w", encoding="utf-8") as ef:
+                    ef.write(tb)
+                failed_runs.append((case_name, model_name, f"{type(e).__name__}: {e}"))
+                case_failed.append(model_name)
                 wandb.finish(exit_code=1)
+                gc.collect()
                 continue
 
         # Case summary (training-only)
@@ -330,6 +353,12 @@ def main():
         if args.no_plots:
             continue
         loss_overlay = plot_case_loss_overlay(per_model_metrics, os.path.join(summary_dir, "loss_overlay.png"))
+        data_loss_overlay = plot_case_loss_overlay(
+            per_model_metrics,
+            os.path.join(summary_dir, "data_loss_overlay.png"),
+            metric_key="val_data_loss",
+            title="Validation Data Loss Comparison (Fair PI vs. Non-PI)",
+        )
         test_loss_comp = plot_case_final_metrics(per_model_tests, "test_loss", os.path.join(summary_dir, "test_loss_comparison.png"))
         publication_summary = plot_publication_summary(
             per_model_tests,
@@ -341,11 +370,13 @@ def main():
             os.path.join(summary_dir, "index.json"),
             {
                 "case": case_name,
-                "models": models_to_train,
+                "models": summary_models,
+                "failed_models": case_failed,
                 "generated_at": datetime.now().isoformat(),
                 "files": {
                     "case_metrics_csv": master_csv,
                     "loss_overlay": loss_overlay,
+                    "data_loss_overlay": data_loss_overlay,
                     "test_loss_comparison": test_loss_comp,
                     "publication_summary": publication_summary,
                 },
@@ -353,10 +384,17 @@ def main():
         )
 
     print(f"\n{'='*60}")
-    print(f"  All done! ({current}/{total} completed)")
+    succeeded = current - len(failed_runs)
+    print(f"  All done! ({succeeded}/{total} succeeded, {len(failed_runs)} failed)")
     if wandb_mode == "offline":
         print(f"  Sync to cloud: wandb sync {config.get('logger', {}).get('save_dir', 'wandb_logs')}/wandb/latest-run")
     print(f"{'='*60}\n")
+
+    if failed_runs:
+        print("FAILED TRAINING RUNS:")
+        for c, m, err in failed_runs:
+            print(f"  - {c} / {m}: {err}")
+        sys.exit(1)
 
 
 if __name__ == "__main__":

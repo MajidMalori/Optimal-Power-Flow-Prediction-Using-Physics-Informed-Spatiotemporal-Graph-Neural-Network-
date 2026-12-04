@@ -3,7 +3,7 @@ data:
   data_dir: "data/prep"
   case_name: "case33"
   batch_size: 128       # Optimal for 60k-sample Linux CPU (use --batch-size 256 on GPU)
-  num_workers: 4        # Used on Linux fork DataLoader (auto-disabled on Windows)
+  num_workers: 0        # Tensors are already in RAM; 0 avoids fork-after-threads/SHM crashes and is ~50% faster on CPU
   seq_len: 4
 
 model:

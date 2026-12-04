@@ -21,6 +21,7 @@ Outputs: reports/<task>/stress/<case>/stress_summary.csv
 from __future__ import annotations
 
 import argparse
+import gc
 import os
 import sys
 import warnings
@@ -148,10 +149,12 @@ def main():
     seq_cfg = int(tcfg["data"]["seq_len"])
 
     rows = []
+    missing = []
     for name in models:
         ckpt = args.ckpt or find_checkpoint(ckpt_root, name, case)
         if not ckpt:
-            print(f"  [skip] {name}: no checkpoint under {os.path.relpath(ckpt_root, ROOT)}")
+            print(f"  [MISSING] {name}: no checkpoint under {os.path.relpath(ckpt_root, ROOT)}")
+            missing.append(name)
             continue
         model = load_model(name, ckpt)
         temporal = model.hparams.get("temporal", "none") != "none"
@@ -164,7 +167,11 @@ def main():
         for regime in regimes:
             res = evaluate_regime(model, dm, regime, seed=args.seed, max_batches=args.max_batches)
             rows.append({"model": name, **res})
+        del model, dm
+        gc.collect()
 
+    if missing:
+        sys.exit(f"Missing checkpoints for requested model(s) on {case}: {', '.join(missing)}")
     if not rows:
         sys.exit("No model evaluated.")
     df = pd.DataFrame(rows)

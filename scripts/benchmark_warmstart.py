@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import gc
 import glob
 import json
 import logging
@@ -401,14 +402,22 @@ def main():
 
     # 1. Predictions of every model on the test split.
     preds = {}
+    missing = []
     for name in models:
+        name = name.strip()
+        if not name:
+            continue
         ckpt = args.ckpt or find_checkpoint(ckpt_root, name, case)
         if not ckpt:
-            print(f"  [skip] {name}: no checkpoint under {os.path.relpath(ckpt_root, ROOT)}")
+            print(f"  [MISSING] {name}: no checkpoint under {os.path.relpath(ckpt_root, ROOT)}")
+            missing.append(name)
             continue
         idx, out = predict_test(load_model(name, ckpt), args.task, case, int(tcfg["data"]["seq_len"]), s_base)
         preds[name] = (dict(zip(idx.tolist(), range(len(idx)))), out)
         print(f"  {name}: {len(idx)} test predictions, {out['infer_ms']:.2f} ms/sample ({os.path.relpath(ckpt, ROOT)})")
+        gc.collect()
+    if missing and args.models:
+        sys.exit(f"Missing checkpoints for explicitly requested model(s) on {case}: {', '.join(missing)}")
     if not preds:
         sys.exit("No trained model found.")
 

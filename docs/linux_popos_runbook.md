@@ -206,7 +206,7 @@ python scripts/preprocess_data.py --task $TASK --case 118
 ```
 
 ### Step 3: Model Training (All 9 Architectures)
-**First principles:** Trains all 9 models (`StandardGCN`, `DynamicGCN`, `PIGCN`, `PIGCLSTM`, `PIGCGRU`, `PIResnetGCLSTM`, `PIResnetGCGRU`, `MLP`, `PIMLP`) using your tuned `configs/training.yaml` (`batch_size=128`, `num_workers=4`, `lr=0.0015`, `physics_warmup_epochs=3`, `max_epochs=25`, `early_stopping.patience=6`, selecting checkpoints fairly on `val_data_loss`).
+**First principles:** Trains all 9 models (`StandardGCN`, `DynamicGCN`, `PIGCN`, `PIGCLSTM`, `PIGCGRU`, `PIResnetGCLSTM`, `PIResnetGCGRU`, `MLP`, `PIMLP`) using your tuned `configs/training.yaml` (`batch_size=128`, `num_workers=0`, `lr=0.0015`, `physics_warmup_epochs=3`, `max_epochs=25`, `early_stopping.patience=6`, selecting checkpoints fairly on `val_data_loss`).
 
 ```bash
 python scripts/train.py --task $TASK --case 33 --epochs $EPOCHS --models "$MODELS" --offline
