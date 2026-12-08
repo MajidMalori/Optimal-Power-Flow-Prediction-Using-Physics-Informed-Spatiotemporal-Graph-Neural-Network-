@@ -312,7 +312,7 @@ def plot_ablation(case: str, abl_dir: str, out_dir: str, task: str = "opf") -> s
         ax.set_xticks(x)
         ax.set_xticklabels(df["variant"], rotation=25, ha="right", fontsize=8.5)
         ax.set_ylabel(ylabel)
-        ax.set_title(title + (" (±95% CI)" if has_err else ""))
+        ax.set_title(title + ("\n(±95% CI)" if has_err else ""), fontsize=10.5, pad=6)
         top_vals = vals + (yerr if has_err else 0.0)
         vmax = float(np.max(top_vals)) if len(top_vals) else 1.0
         if ylim_top is not None:
@@ -327,9 +327,9 @@ def plot_ablation(case: str, abl_dir: str, out_dir: str, task: str = "opf") -> s
 
     has_pg = "mae_pg" in df and df["mae_pg"].notna().any()
     has_pb = "power_balance" in df and df["power_balance"].notna().any()
-    panels = [("mae_vm", "Voltage Magnitude MAE (p.u.)", "Voltage Accuracy (Lower = Better)", None)]
+    panels = [("mae_vm", "Voltage Magnitude MAE (p.u.)", "Voltage MAE (Lower = Better)", None)]
     if has_pg:
-        panels.append(("mae_pg", "Active Dispatch Pg MAE (p.u.)", "OPF Dispatch Accuracy", None))
+        panels.append(("mae_pg", "Active Dispatch Pg MAE (p.u.)", "OPF Dispatch Pg MAE (Lower = Better)", None))
     if has_pb:
         panels.append(("power_balance", "Power Balance Residual", "Physics Violation (Lower = Better)", None))
     if "csr_constraint" in df and df["csr_constraint"].notna().any():
@@ -337,14 +337,14 @@ def plot_ablation(case: str, abl_dir: str, out_dir: str, task: str = "opf") -> s
     elif "ws_converged_pct" in df:
         panels.append(("ws_converged_pct", "Warm-Start Convergence (%)", "Solver Convergence", 110.0))
 
-    fig, axes = plt.subplots(1, len(panels), figsize=(4.5 * len(panels), 4.6))
+    fig, axes = plt.subplots(1, len(panels), figsize=(4.8 * len(panels), 4.9))
     if len(panels) == 1:
         axes = [axes]
     for ax, (col, ylab, title, ytop) in zip(axes, panels):
         _bar_ci(ax, col, ylab, title, ytop)
 
     fig.suptitle(f"{case.upper()} {task.upper()} Component Ablation (Full PIResnetGCGRU vs. Variants; * = non-overlapping 95% CI)",
-                 fontweight="bold", y=1.02)
+                 fontweight="bold", y=1.03)
     return _save(fig, out_dir, f"05_{task}_ablation_study.png")
 
 
@@ -677,7 +677,7 @@ def plot_statistical_significance(case: str, ws_dir: str, out_dir: str, task: st
         box_colors.append("#2ca02c" if ini == "repair" else ("#7f7f7f" if mod == "-" else "#1f77b4"))
 
     if dists:
-        bp = ax1.boxplot(dists, vert=False, tick_labels=valid_labels, patch_artist=True, showmeans=True)
+        bp = ax1.boxplot(dists, orientation="horizontal", tick_labels=valid_labels, patch_artist=True, showmeans=True)
         for patch, col in zip(bp["boxes"], box_colors):
             patch.set_facecolor(col)
             patch.set_alpha(0.65)
